@@ -229,6 +229,8 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
 
     assert!(index1.k() == index2.k());
     let k = index1.k();
+    // The result is a one-orientation index if either input is
+    let one_orientation = index1.is_one_orientation() || index2.is_one_orientation();
     let merged_length = interleaving.s1.len();
     let n_kmers = merged_length - interleaving.is_dummy.count_ones();
     log::info!("Merging into {} distinct k-mers", n_kmers);
@@ -279,14 +281,16 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
                 total_in_edges, stripped_len, stripped_len - 1 - total_in_edges);
         }
         log::info!("Building the subset rank structure");
-        let result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
+        let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
+        result.set_one_orientation(one_orientation);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge/strip]");
         (result, Some(removed))
     } else {
         drop(interleaving);
         log::info!("Building the subset rank structure");
-        let result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
+        let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
+        result.set_one_orientation(one_orientation);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge]");
         // Nothing was removed, either because stripping was not requested or because there was nothing to strip

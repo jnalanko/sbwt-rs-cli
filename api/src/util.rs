@@ -521,6 +521,19 @@ where
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn seq_stream_with_orientations() {
+        use crate::{SeqStream, Orientation};
+        let seqs: Vec<Vec<u8>> = vec![b"AACG".to_vec(), b"GGTA".to_vec(), b"CATT".to_vec()];
+        let orientations = vec![Orientation::Forward, Orientation::Reverse, Orientation::Forward];
+        let mut stream = SeqStreamWithOrientations::new(crate::VecSeqStream::new(&seqs), orientations);
+        let mut out = vec![];
+        while let Some(seq) = stream.stream_next() {
+            out.push(seq.to_vec());
+        }
+        assert_eq!(out, vec![b"AACG".to_vec(), b"TACC".to_vec(), b"CATT".to_vec()]);
+    }
+
     use rand::{seq::SliceRandom, Rng, SeedableRng};
 
     use super::{for_each_one_bit, *};
@@ -733,6 +746,44 @@ impl<SS: crate::SeqStream + Send> crate::SeqStream for SeqStreamWithPossiblyRevC
         } else {
             jseqio::reverse_complement_in_place(&mut self.rc_buf);
             Some(&self.rc_buf)
+        }
+    }
+}
+
+/// Wraps a [crate::SeqStream] so that every sequence whose orientation is
+/// [crate::Orientation::Reverse] is replaced by its reverse complement: the i-th sequence gets the
+/// i-th orientation, e.g. from [crate::optimize_unitig_orientation] on the same sequences. Panics
+/// if the numbers of sequences and orientations differ.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SeqStreamWithOrientations<SS: crate::SeqStream + Send>{
+    inner: SS,
+    orientations: Vec<crate::Orientation>,
+    next: usize, // The index of the next sequence
+    rc_buf: Vec<u8>,
+}
+
+impl<SS: crate::SeqStream + Send> SeqStreamWithOrientations<SS> {
+    pub fn new(inner: SS, orientations: Vec<crate::Orientation>) -> Self {
+        Self { inner, orientations, next: 0, rc_buf: Vec::<u8>::new() }
+    }
+}
+
+impl<SS: crate::SeqStream + Send> crate::SeqStream for SeqStreamWithOrientations<SS>{
+    fn stream_next(&mut self) -> Option<&[u8]> {
+        let Some(seq) = self.inner.stream_next() else {
+            assert_eq!(self.next, self.orientations.len(), "fewer sequences than orientations");
+            return None;
+        };
+        assert!(self.next < self.orientations.len(), "more sequences than orientations");
+        let orientation = self.orientations[self.next];
+        self.next += 1;
+        if orientation == crate::Orientation::Reverse {
+            self.rc_buf.clear();
+            self.rc_buf.extend(seq);
+            jseqio::reverse_complement_in_place(&mut self.rc_buf);
+            Some(&self.rc_buf)
+        } else {
+            Some(seq)
         }
     }
 }

@@ -15,8 +15,9 @@ use crate::util::ACGT_TO_0123;
 pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
     pub sbwt: &'a SbwtIndex<SS>,
     pub sufgroups: &'a Sufgroups,
-    /// Whether the index has only one orientation of each k-mer, so that a k-mer of a read is
-    /// looked up in both orientations. Not supported yet.
+    /// Whether a k-mer of a read is looked up in both orientations: set for a one-orientation index
+    /// ([SbwtIndex::is_one_orientation]), or with [KmerLookupIndex::both_orientations]. Not
+    /// supported yet.
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize,
@@ -30,8 +31,17 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
         let canonical = sbwt.is_one_orientation();
-        assert!(!canonical, "one-orientation (canonical) indexes are not supported yet");
         KmerLookupIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
+    }
+
+    /// Look up the k-mers in both orientations, also if the index is not marked as a
+    /// one-orientation index (e.g. an index built without reverse complements, or before the mark
+    /// existed). Searching both orientations is never wrong, only slower on k-mers that are not in
+    /// the index; a one-orientation index is always searched in both, so there is no way to turn
+    /// it off.
+    pub fn both_orientations(mut self) -> Self {
+        self.canonical = true;
+        self
     }
 
     pub fn k(&self) -> usize {
@@ -49,6 +59,7 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
         // 32 reads in flight, their searches from scratch 16 at a time
         const READS: usize = 32;
         const BATCH_SIZE: usize = 16;
+        assert!(!self.canonical, "searching both orientations is not supported yet");
         let k = self.k;
         let mut result: Vec<Vec<Option<usize>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
         restart_kmers_queued_fskip::<SS, &[u8], READS, BATCH_SIZE>(self.sbwt, self.sufgroups, queries, |r, s, x| {

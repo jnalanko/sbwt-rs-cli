@@ -1054,6 +1054,8 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
         assert!(index1.k() == index2.k());
     }
     let k = index1.k();
+    // The result is a one-orientation index if either input is (a filter has only index1)
+    let one_orientation = index1.is_one_orientation() || matches!(&second, SecondInput::Index(index2) if index2.is_one_orientation());
     let merged_length = interleaving.s1.len();
     let (log_prefix, result_name, verb) = second.log_names(difference);
 
@@ -1146,7 +1148,9 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
     };
 
     log::info!("{} Building subset rank structure", log_prefix);
-    Ok((build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length), positions))
+    let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
+    result.set_one_orientation(one_orientation);
+    Ok((result, positions))
 }
 
 #[cfg(test)]

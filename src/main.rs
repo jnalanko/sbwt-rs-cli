@@ -251,6 +251,7 @@ fn run_builder<SS: SubsetSeq + Send>(matches: &clap::ArgMatches, reader: Box<dyn
     #[cfg(not(feature = "libsais"))]
     let via_libsais = false;
     let add_revcomp = matches.get_flag("add-revcomp");
+    let one_orientation = matches.get_flag("one-orientation");
     let add_all_dummy_paths = matches.get_flag("add-all-dummy-paths");
     let precalc_length = *matches.get_one::<usize>("prefix-precalc-length").unwrap();
     let temp_dir = matches.get_one::<std::path::PathBuf>("temp-dir").unwrap();
@@ -258,7 +259,7 @@ fn run_builder<SS: SubsetSeq + Send>(matches: &clap::ArgMatches, reader: Box<dyn
     if via_libsais {
         #[cfg(feature = "libsais")]
         {
-            let builder = BuildByLibsais::new(reader, k).subset_seq::<SS>().stream_suffix_array_from_disk(stream_suffix_array_from_disk).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
+            let builder = BuildByLibsais::new(reader, k).subset_seq::<SS>().stream_suffix_array_from_disk(stream_suffix_array_from_disk).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).one_orientation(one_orientation).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
             run!(builder)
         }
         #[cfg(not(feature = "libsais"))]
@@ -266,13 +267,13 @@ fn run_builder<SS: SubsetSeq + Send>(matches: &clap::ArgMatches, reader: Box<dyn
             panic!("--via-libsais requires sbwt-cli to be built with `--features libsais`");
         }
     } else if bounded_suffix_sort {
-        let builder = BuildByBoundedSuffixSort::new(reader, k).subset_seq::<SS>().prefix_length_for_bucket_sort(bucket_sort_prefix_length).stream_suffix_array_from_disk(stream_suffix_array_from_disk).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
+        let builder = BuildByBoundedSuffixSort::new(reader, k).subset_seq::<SS>().prefix_length_for_bucket_sort(bucket_sort_prefix_length).stream_suffix_array_from_disk(stream_suffix_array_from_disk).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).one_orientation(one_orientation).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
         run!(builder)
     } else if in_memory {
-        let builder = BitPackedKmerSortingMem::new(reader, k).subset_seq::<SS>().mem_gb(mem_gb).dedup_batches(dedup_batches).n_threads(n_threads).add_rev_comp(add_revcomp).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
+        let builder = BitPackedKmerSortingMem::new(reader, k).subset_seq::<SS>().mem_gb(mem_gb).dedup_batches(dedup_batches).n_threads(n_threads).add_rev_comp(add_revcomp).one_orientation(one_orientation).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
         run!(builder)
     } else {
-        let builder = BitPackedKmerSortingDisk::new(reader, k).subset_seq::<SS>().mem_gb(mem_gb).dedup_batches(dedup_batches).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
+        let builder = BitPackedKmerSortingDisk::new(reader, k).subset_seq::<SS>().mem_gb(mem_gb).dedup_batches(dedup_batches).temp_dir(temp_dir).n_threads(n_threads).add_rev_comp(add_revcomp).one_orientation(one_orientation).build_lcs(build_lcs).precalc_length(precalc_length).add_all_dummy_paths(add_all_dummy_paths);
         run!(builder)
     }
 }
@@ -297,17 +298,40 @@ fn build_command(matches: &clap::ArgMatches){
     // have a measurable performance hit? It's probably alright if the input sequences
     // are long (100+ base pairs?), but I'm not sure about shorter sequences. We could switch 
     //to enum dispatch or even monomorphized IO.
-    let reader: Box<dyn crate::SeqStream + Send> = match input_mode {
+    let open_reader = || -> Box<dyn crate::SeqStream + Send> { match &input_mode {
         InputMode::SingleFile(path_buf) => {
-            let reader = MySeqReader{inner: jseqio::reader::DynamicFastXReader::from_file(&path_buf).unwrap()};
+            let reader = MySeqReader{inner: jseqio::reader::DynamicFastXReader::from_file(path_buf).unwrap()};
             Box::new(reader)
         }
         InputMode::FileList(path_buf) => {
-            let paths = read_lines(&path_buf);
+            let paths = read_lines(path_buf);
             let multi_reader = MyMultiFileSeqReader::new(paths);
             Box::new(multi_reader)
         }
+    }};
+
+    // A one-orientation index: the input is read twice, first to choose the orientation of each
+    // sequence, then to build from the sequences in those orientations.
+    let one_orientation = matches.get_flag("one-orientation");
+    let reader: Box<dyn crate::SeqStream + Send> = if one_orientation {
+        let k = *matches.get_one::<usize>("k").unwrap();
+        log::info!("Choosing the orientations of the input sequences");
+        let start_time = std::time::Instant::now();
+        let orientations = sbwt::optimize_unitig_orientation(open_reader(), k);
+        log::info!("Orientations chosen in {:.2} seconds", start_time.elapsed().as_secs_f64());
+        Box::new(sbwt::SeqStreamWithOrientations::new(open_reader(), orientations))
+    } else {
+        open_reader()
     };
+
+    // The output files of a one-orientation index get the suffix _one_orientation on the prefix,
+    // unless the prefix already ends with it.
+    let mut out_prefix = out_prefix.clone();
+    if one_orientation && !out_prefix.to_string_lossy().ends_with("_one_orientation") {
+        let mut s = out_prefix.into_os_string();
+        s.push("_one_orientation");
+        out_prefix = PathBuf::from(s);
+    }
 
     // Need to do this to be able to append .sbwt to the filename (PathBuf can only set extension, which replaces the existing one, meaning we can't stack extensions).
     let mut sbwt_outfile = out_prefix.clone().into_os_string().into_string().unwrap();
@@ -720,6 +744,15 @@ fn lookup_query_command(matches: &clap::ArgMatches){
 
     // Read sbwt
     let index = load_index_for_queries(indexfile, cpp_format, no_convert);
+
+    // A one-orientation index is always searched in both orientations; --both-orientations does
+    // this for any index.
+    let both_orientations = matches.get_flag("both-orientations") || index.is_one_orientation();
+    if both_orientations {
+        log::info!("Searching both orientations of each k-mer ({})", if index.is_one_orientation() { "one-orientation index" } else { "--both-orientations" });
+        eprintln!("Error: searching both orientations is not supported yet");
+        std::process::exit(1);
+    }
 
     // Which search runs:
     // 1. --sufgroups-file given: the batched search with those suffix group marks (also if --lcs-file
@@ -1557,6 +1590,11 @@ fn build_subcommand() -> clap::Command {
             .long("add-revcomp")
             .short('r')
             .action(clap::ArgAction::SetTrue))
+        .arg(clap::Arg::new("one-orientation")
+            .help("Build a one-orientation index, without reverse complements, marked so that queries search both orientations of a k-mer. The input is read twice: the sequences are first oriented so that neighbouring k-mers link up. Smallest when every k-mer is in the input in one orientation only, as in the unitigs of a canonical de Bruijn graph (e.g. from GGCAT); a k-mer that is in the input in both orientations is in the index in both. Adds _one_orientation to the output prefix.")
+            .long("one-orientation")
+            .conflicts_with("add-revcomp")
+            .action(clap::ArgAction::SetTrue))
         .arg(clap::Arg::new("add-all-dummy-paths")
             .help("Include all dummy paths for every DNA run in the input, not only those strictly required by the SBWT structure.")
             .long("add-all-dummy-paths")
@@ -1717,6 +1755,11 @@ fn main() {
                 .help("Instead of colex ranks, prints an ascii bitvector B for each query sequence, such that B[i] = 1 iff the i-th k-mer is present in the index.")
                 .short('b')
                 .long("membership-only")
+                .action(clap::ArgAction::SetTrue)
+            )
+            .arg(clap::Arg::new("both-orientations")
+                .help("Look up each k-mer in both orientations, for an index that has some k-mers in one orientation only (e.g. built without --add-revcomp). A one-orientation index (build --one-orientation) is always searched in both orientations. Not supported yet.")
+                .long("both-orientations")
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("load-cpp-format")

@@ -126,6 +126,29 @@ mod tests {
         
     }
 
+    /// The result of a set operation is a one-orientation index if either input is.
+    #[test]
+    fn one_orientation_mark_of_results() {
+        let k = 21;
+        let seq1 = crate::util::gen_random_dna_string(300, 41);
+        let mut seq2 = seq1[100..].to_vec();
+        seq2.extend(crate::util::gen_random_dna_string(200, 42));
+        let build = |seq: &[u8], one_orientation: bool| {
+            BitPackedKmerSortingMem::new_from_slices(&[seq], k).one_orientation(one_orientation).build_select_support(true).run().0
+        };
+        for (o1, o2) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (a, b) = (build(&seq1, o1), build(&seq2, o2));
+            let expected = o1 || o2;
+            let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
+            assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).is_one_orientation(), expected);
+            assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).is_one_orientation(), expected);
+            assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().is_one_orientation(), expected);
+            assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().is_one_orientation(), expected);
+            let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
+            assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().is_one_orientation(), o1);
+        }
+    }
+
     // ── Merge helpers ──────────────────────────────────────────────────
 
 // Returns the number of redundant dummy nodes removed by the merge
