@@ -25,9 +25,11 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
 impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
 
     /// Create a new k-mer lookup index from an SBWT index and its suffix group marks.
-    /// `canonical`: see [KmerLookupIndex::canonical] (not supported yet).
-    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups, canonical: bool) -> Self {
+    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::is_one_orientation] (one-orientation
+    /// indexes are not supported yet).
+    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
+        let canonical = sbwt.is_one_orientation();
         assert!(!canonical, "one-orientation (canonical) indexes are not supported yet");
         KmerLookupIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
     }
@@ -779,7 +781,7 @@ mod tests {
 
         fn check<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: &Sufgroups, queries: &[&[u8]], name: &str) {
             let k = sbwt.k();
-            let result = KmerLookupIndex::new(sbwt, sufgroups, false).streaming_search(queries);
+            let result = KmerLookupIndex::new(sbwt, sufgroups).streaming_search(queries);
             assert_eq!(result.len(), queries.len());
             for (read, ranks) in queries.iter().zip(result.iter()) {
                 let expected: Vec<Option<usize>> = if read.len() < k { vec![] } else {

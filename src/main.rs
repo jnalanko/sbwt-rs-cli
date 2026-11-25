@@ -561,7 +561,7 @@ fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&
         }
     }
 
-    let index = sufgroups.map(|sufgroups| KmerLookupIndex::new(sbwt, sufgroups, false));
+    let index = sufgroups.map(|sufgroups| KmerLookupIndex::new(sbwt, sufgroups));
     let mut query_reader = DynamicFastXReader::from_file(&queryfile).unwrap();
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
@@ -1373,9 +1373,11 @@ fn transform_index_command(matches: &clap::ArgMatches) {
     let mut out = BufWriter::new(File::create(outfile).unwrap());
 
     let index = load_index(indexfile, cpp_format);
+    // The conversions below rebuild the index from its parts, which do not include this mark.
+    let one_orientation = index.is_one_orientation();
 
     // The target type strings are validated by clap, so no other combinations are possible.
-    let transformed = match (index, target_type.as_str()) {
+    let mut transformed = match (index, target_type.as_str()) {
         (SbwtIndexVariant::SubsetMatrix(sbwt), "bit_matrix") => {
             log::warn!("The index is already a bit matrix index");
             SbwtIndexVariant::SubsetMatrix(sbwt)
@@ -1443,6 +1445,8 @@ fn transform_index_command(matches: &clap::ArgMatches) {
         },
         (_, t) => unreachable!("Unknown target index type {}", t),
     };
+
+    transformed.set_one_orientation(one_orientation);
 
     log::info!("Serializing to {}", outfile.display());
     let n_bytes = transformed.serialize(&mut out).unwrap();

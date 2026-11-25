@@ -94,6 +94,9 @@ pub struct SbwtIndex<SS: SubsetSeq> {
     k: usize,
     C: Vec<usize>, // Cumulative character counts (includes one ghost dollar)
     prefix_lookup_table: PrefixLookupTable,
+    // The index has exactly one k-mer of every pair of a k-mer and its reverse complement, in either
+    // orientation (see [SbwtIndex::is_one_orientation]).
+    one_orientation: bool,
 }
 
 
@@ -347,7 +350,8 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
             n_kmers,
             k,
             C,
-            prefix_lookup_table
+            prefix_lookup_table,
+            one_orientation: false,
         };
 
         Ok(index)
@@ -743,10 +747,26 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         &self.sbwt
     }
 
+    /// Whether the index has exactly one k-mer of every pair of a k-mer and its reverse complement,
+    /// in either orientation (built as such; see [SbwtIndex::set_one_orientation]). The k-mers of
+    /// such an index must be searched in both orientations. False for an index built with or
+    /// without reverse complements in the usual way.
+    pub fn is_one_orientation(&self) -> bool {
+        self.one_orientation
+    }
+
+    /// Marks the index as having exactly one k-mer of every pair of a k-mer and its reverse
+    /// complement ([SbwtIndex::is_one_orientation]). The mark is saved in the type identifier of
+    /// [crate::SbwtIndexVariant::serialize] and restored by [crate::SbwtIndexVariant::load]. It is
+    /// not part of [SbwtIndex::into_parts]: a conversion through the parts has to set it again.
+    pub fn set_one_orientation(&mut self, one_orientation: bool) {
+        self.one_orientation = one_orientation;
+    }
+
     /// Internal function: construct from parts.
     #[allow(non_snake_case)]
     pub fn from_parts(subset_rank: SS, n_kmers: usize, k: usize, C: Vec<usize>, prefix_lookup_table: PrefixLookupTable) -> Self {
-        Self {sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table}
+        Self {sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table, one_orientation: false}
     }
 
     // Returns the subset rank structure, the number of k-mers, k, the C-array and the prefix lookup table
@@ -763,7 +783,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         }
         let C = subset_rank.get_C_array();
         let n = subset_rank.len();
-        let mut index = Self{sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table: PrefixLookupTable::new_empty(n)};
+        let mut index = Self{sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table: PrefixLookupTable::new_empty(n), one_orientation: false};
         index.prefix_lookup_table = PrefixLookupTable::new(&index, precalc_prefix_length);
 
         index

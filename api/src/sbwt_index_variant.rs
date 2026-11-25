@@ -4,6 +4,18 @@ use std::io::Write;
 
 use crate::{LcsArray, PrefixLookupTable, SbwtIndex, StreamingIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, compact_int_vector::CompactIntVector, dbg::Dbg};
 
+/// The suffix of the type identifier in the file of an index with exactly one k-mer of every pair
+/// of a k-mer and its reverse complement ([SbwtIndex::is_one_orientation]).
+pub const ONE_ORIENTATION_SUFFIX: &[u8] = b"/one-orientation";
+
+// The type identifier without the one-orientation suffix, and whether it had the suffix.
+fn split_one_orientation(type_id: &[u8]) -> (&[u8], bool) {
+    match type_id.strip_suffix(ONE_ORIENTATION_SUFFIX) {
+        Some(base) => (base, true),
+        None => (type_id, false),
+    }
+}
+
 /// An enum listing SbwtIndex types built on different subset rank implementations provided in this crate. 
 pub enum SbwtIndexVariant {
     SubsetMatrix(SbwtIndex<SubsetMatrix>),
@@ -122,33 +134,35 @@ impl SbwtIndexVariant {
 
     /// Serializes an index that is wrapped in an enum describing the used subset rank structure type.
     /// The format includes a type identifier so the correct variant can later be loaded with [SbwtIndexVariant::load].
+    ///
+    /// For an index with one orientation ([SbwtIndex::is_one_orientation]), the type identifier gets
+    /// the suffix [ONE_ORIENTATION_SUFFIX], which [SbwtIndexVariant::load] removes again.
     pub fn serialize(&self, out: &mut impl std::io::Write) -> std::io::Result<usize> {
-        match self {
-            SbwtIndexVariant::SubsetMatrix(sbwt) => {
-                out.write_all(&(b"SubsetMatrix".len() as u64).to_le_bytes())?;
-                out.write_all(b"SubsetMatrix")?;
-                sbwt.serialize(out)
-            },
-            SbwtIndexVariant::SubsetCorrectionSets(sbwt) => {
-                out.write_all(&(b"SubsetCorrectionSets".len() as u64).to_le_bytes())?;
-                out.write_all(b"SubsetCorrectionSets")?;
-                sbwt.serialize(out)
-            }
-            SbwtIndexVariant::SubsetInterleavedMatrix(sbwt) => {
-                out.write_all(&(b"SubsetInterleavedMatrix".len() as u64).to_le_bytes())?;
-                out.write_all(b"SubsetInterleavedMatrix")?;
-                sbwt.serialize(out)
-            }
+        let mut type_id = match self {
+            SbwtIndexVariant::SubsetMatrix(_) => b"SubsetMatrix".to_vec(),
+            SbwtIndexVariant::SubsetCorrectionSets(_) => b"SubsetCorrectionSets".to_vec(),
+            SbwtIndexVariant::SubsetInterleavedMatrix(_) => b"SubsetInterleavedMatrix".to_vec(),
+        };
+        if self.is_one_orientation() {
+            type_id.extend_from_slice(ONE_ORIENTATION_SUFFIX);
         }
+        out.write_all(&(type_id.len() as u64).to_le_bytes())?;
+        out.write_all(&type_id)?;
+        forward!(self, serialize(out))
     }
 
     /// Loads an index that was stored with [SbwtIndexVariant::serialize]. This includes a type identifier
     /// to load the correct subset rank variant.
+    ///
+    /// An index saved with one orientation ([SbwtIndex::is_one_orientation]) is loaded with that mark.
     pub fn load(input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
         let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input).unwrap();
         let mut type_id = vec![0_u8; type_id_len as usize];
         input.read_exact(&mut type_id)?;
-        Self::load_type(&type_id, input)
+        let (type_id, one_orientation) = split_one_orientation(&type_id);
+        let mut index = Self::load_type(type_id, input)?;
+        index.set_one_orientation(one_orientation);
+        Ok(index)
     }
 
     /// Like [SbwtIndexVariant::load], but an index of the bit matrix ([SubsetMatrix], rank9) is
@@ -161,12 +175,21 @@ impl SbwtIndexVariant {
         let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input)?;
         let mut type_id = vec![0_u8; type_id_len as usize];
         input.read_exact(&mut type_id)?;
-        if type_id == b"SubsetMatrix" {
-            Ok(SbwtIndexVariant::SubsetInterleavedMatrix(SbwtIndex::<SubsetInterleavedMatrix>::load_with(input, SubsetInterleavedMatrix::load_from_subset_matrix)?))
+        let (type_id, one_orientation) = split_one_orientation(&type_id);
+        let mut index = if type_id == b"SubsetMatrix" {
+            SbwtIndexVariant::SubsetInterleavedMatrix(SbwtIndex::<SubsetInterleavedMatrix>::load_with(input, SubsetInterleavedMatrix::load_from_subset_matrix)?)
         } else {
-            Self::load_type(&type_id, input)
-        }
+            Self::load_type(type_id, input)?
+        };
+        index.set_one_orientation(one_orientation);
+        Ok(index)
     }
+
+    /// [SbwtIndex::is_one_orientation] of the wrapped index.
+    pub fn is_one_orientation(&self) -> bool { forward!(self, is_one_orientation()) }
+
+    /// [SbwtIndex::set_one_orientation] on the wrapped index.
+    pub fn set_one_orientation(&mut self, one_orientation: bool) { forward!(self, set_one_orientation(one_orientation)) }
 
     // The index of type `type_id` (the start of the file, read by the caller) from `input`.
     fn load_type(type_id: &[u8], input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
@@ -216,6 +239,55 @@ impl crate::streaming_index::ExtendRight for SbwtIndexVariant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The one-orientation mark is saved in the type identifier and restored by load and
+    // load_optimized; an index without the mark is saved exactly as before.
+    #[test]
+    fn one_orientation_mark_saved_and_loaded() {
+        let seqs: Vec<Vec<u8>> = (0..4_u64).map(|i| crate::util::gen_random_dna_string(200 + 31 * i as usize, 5 + i)).collect();
+        let k = 21;
+        let matrix = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run().0;
+        let variants = [
+            SbwtIndexVariant::SubsetMatrix(matrix.clone()),
+            SbwtIndexVariant::SubsetCorrectionSets(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).subset_seq::<SubsetCorrectionSets>().run().0),
+            SbwtIndexVariant::SubsetInterleavedMatrix(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).subset_seq::<SubsetInterleavedMatrix>().run().0),
+        ];
+        for mut variant in variants {
+            assert!(!variant.is_one_orientation());
+            for one_orientation in [false, true] {
+                variant.set_one_orientation(one_orientation);
+                let mut file = vec![];
+                variant.serialize(&mut file).unwrap();
+                // The type identifier: the type name, with the suffix only when marked
+                let type_id_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+                let type_id = &file[8..8 + type_id_len];
+                assert_eq!(type_id.ends_with(ONE_ORIENTATION_SUFFIX), one_orientation);
+                if !one_orientation {
+                    // The same bytes as before the mark existed: the type name, then the index
+                    let mut expected = vec![];
+                    expected.extend_from_slice(&(type_id_len as u64).to_le_bytes());
+                    expected.extend_from_slice(type_id);
+                    forward!(&variant, serialize(&mut expected)).unwrap();
+                    assert_eq!(file, expected);
+                    assert!([&b"SubsetMatrix"[..], b"SubsetCorrectionSets", b"SubsetInterleavedMatrix"].contains(&type_id));
+                }
+                let loaded = SbwtIndexVariant::load(&mut file.as_slice()).unwrap();
+                assert_eq!(loaded.is_one_orientation(), one_orientation);
+                let optimized = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
+                assert_eq!(optimized.is_one_orientation(), one_orientation);
+                match (&variant, &loaded) {
+                    (SbwtIndexVariant::SubsetMatrix(a), SbwtIndexVariant::SubsetMatrix(b)) => assert_eq!(a, b),
+                    (SbwtIndexVariant::SubsetCorrectionSets(a), SbwtIndexVariant::SubsetCorrectionSets(b)) => assert_eq!(a, b),
+                    (SbwtIndexVariant::SubsetInterleavedMatrix(a), SbwtIndexVariant::SubsetInterleavedMatrix(b)) => assert_eq!(a, b),
+                    _ => panic!("loaded a different index type"),
+                }
+            }
+        }
+        // The mark is part of equality
+        let mut marked = matrix.clone();
+        marked.set_one_orientation(true);
+        assert_ne!(marked, matrix);
+    }
 
     // load_optimized loads a bit matrix index as the interleaved matrix that converting it after
     // loading gives (with and without select support in the file, and builds none), and the other
