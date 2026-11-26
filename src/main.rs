@@ -553,14 +553,28 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
 // from scratch with SbwtIndex::search_refill, NON_STREAMING_IN_FLIGHT searches in flight. Returns
 // the colex ranks of the k-mers of each query.
 #[allow(non_snake_case)]
-fn non_streaming_search_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, queries: &[&[u8]]) -> Vec<Vec<Option<usize>>> {
+fn non_streaming_search_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<usize>>> {
     const NON_STREAMING_IN_FLIGHT: usize = 32;
     let k = sbwt.k();
     let kmers: Vec<&[u8]> = queries.iter().flat_map(|query| query.windows(k)).collect();
-    let mut colex_ranks = sbwt.search_refill::<NON_STREAMING_IN_FLIGHT>(&kmers).into_iter().map(|r| r.map(|I| {
+    let mut colex_ranks: Vec<Option<usize>> = sbwt.search_refill::<NON_STREAMING_IN_FLIGHT>(&kmers).into_iter().map(|r| r.map(|I| {
         assert!(I.len() == 1);
         I.start
-    }));
+    })).collect();
+    if both_orientations {
+        // The reverse complements of the k-mers not found, searched the same way
+        let missing: Vec<usize> = (0..kmers.len()).filter(|&i| colex_ranks[i].is_none()).collect();
+        let rcs: Vec<u8> = missing.iter().flat_map(|&i| {
+            let mut rc = kmers[i].to_vec();
+            sbwt::reverse_complement_in_place(&mut rc);
+            rc
+        }).collect();
+        let rc_kmers: Vec<&[u8]> = rcs.chunks_exact(k).collect();
+        for (&i, r) in missing.iter().zip(sbwt.search_refill::<NON_STREAMING_IN_FLIGHT>(&rc_kmers)) {
+            colex_ranks[i] = r.map(|I| I.start);
+        }
+    }
+    let mut colex_ranks = colex_ranks.into_iter();
     // Split the colex ranks by query
     queries.iter().map(|query| colex_ranks.by_ref().take((query.len() + 1).saturating_sub(k)).collect()).collect()
 }
@@ -568,7 +582,9 @@ fn non_streaming_search_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, queries: &[
 // lookup_query with a batched search (KmerLookupIndex::streaming_search with the suffix group marks,
 // or non_streaming_search_batched without them): the reads are read and searched in batches of
 // LOOKUP_BATCH_READS, with the same output.
-fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool) {
+// If both_orientations, a k-mer is looked up in both orientations: with the marks by
+// KmerLookupIndex, without them by searching the reverse complements of the k-mers not found.
+fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool, both_orientations: bool) {
     const LOOKUP_BATCH_READS: usize = 10_000;
     log::info!("k = {}, precalc length = {}, # kmers = {}, # sbwt sets = {}", sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
     match sufgroups {
@@ -585,7 +601,10 @@ fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&
         }
     }
 
-    let index = sufgroups.map(|sufgroups| KmerLookupIndex::new(sbwt, sufgroups));
+    let index = sufgroups.map(|sufgroups| {
+        let index = KmerLookupIndex::new(sbwt, sufgroups);
+        if both_orientations { index.both_orientations() } else { index }
+    });
     let mut query_reader = DynamicFastXReader::from_file(&queryfile).unwrap();
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
@@ -609,7 +628,7 @@ fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&
         let queries: Vec<&[u8]> = batch.iter().map(|seq| seq.as_slice()).collect();
         let results = match &index {
             Some(index) => index.streaming_search(&queries),
-            None => non_streaming_search_batched(sbwt, &queries),
+            None => non_streaming_search_batched(sbwt, &queries, both_orientations),
         };
         for colex_ranks in results {
             n_query_kmers += colex_ranks.len();
@@ -750,8 +769,6 @@ fn lookup_query_command(matches: &clap::ArgMatches){
     let both_orientations = matches.get_flag("both-orientations") || index.is_one_orientation();
     if both_orientations {
         log::info!("Searching both orientations of each k-mer ({})", if index.is_one_orientation() { "one-orientation index" } else { "--both-orientations" });
-        eprintln!("Error: searching both orientations is not supported yet");
-        std::process::exit(1);
     }
 
     // Which search runs:
@@ -766,6 +783,10 @@ fn lookup_query_command(matches: &clap::ArgMatches){
         }
         Some(load_sufgroups_for_lookup(f, &index))
     } else if let Some(f) = lcs_filename {
+        if both_orientations {
+            eprintln!("Error: the streaming search with the LCS array (--lcs-file) does not search both orientations yet; without --lcs-file, the batched search is used");
+            std::process::exit(1);
+        }
         log::info!("LCS array given with --lcs-file -> the streaming search with the LCS array, one read at a time");
         log::info!("Loading LCS array from file {}", f.display());
         let lcs = LcsArray::load(&mut std::io::BufReader::new(File::open(f).unwrap())).unwrap();
@@ -796,9 +817,9 @@ fn lookup_query_command(matches: &clap::ArgMatches){
 
     // We upwrap the enum here already to avoid having to do this every time in a tight inner loop during lookup.
     match index {
-        SbwtIndexVariant::SubsetMatrix(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only),
-        SbwtIndexVariant::SubsetCorrectionSets(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only),
-        SbwtIndexVariant::SubsetInterleavedMatrix(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only),
+        SbwtIndexVariant::SubsetMatrix(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only, both_orientations),
+        SbwtIndexVariant::SubsetCorrectionSets(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only, both_orientations),
+        SbwtIndexVariant::SubsetInterleavedMatrix(sbwt) => lookup_query_batched(&sbwt, sufgroups.as_ref(), queryfile, outfile.map(|v| &**v), membership_only, both_orientations),
     }
 }
 
@@ -1758,7 +1779,7 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("both-orientations")
-                .help("Look up each k-mer in both orientations, for an index that has some k-mers in one orientation only (e.g. built without --add-revcomp). A one-orientation index (build --one-orientation) is always searched in both orientations. Not supported yet.")
+                .help("Look up each k-mer in both orientations, for an index that has some k-mers in one orientation only (e.g. built without --add-revcomp). A one-orientation index (build --one-orientation) is always searched in both orientations. Not supported with --lcs-file yet.")
                 .long("both-orientations")
                 .action(clap::ArgAction::SetTrue)
             )

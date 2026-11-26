@@ -16,8 +16,7 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
     pub sbwt: &'a SbwtIndex<SS>,
     pub sufgroups: &'a Sufgroups,
     /// Whether a k-mer of a read is looked up in both orientations: set for a one-orientation index
-    /// ([SbwtIndex::is_one_orientation]), or with [KmerLookupIndex::both_orientations]. Not
-    /// supported yet.
+    /// ([SbwtIndex::is_one_orientation]), or with [KmerLookupIndex::both_orientations].
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize,
@@ -55,13 +54,27 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     /// For each read of `queries`, the colex rank of each of its k-mers in order, or None if the
     /// k-mer is not in the index (including k-mers with characters other than ACGT). A read
     /// shorter than k has no k-mers.
+    ///
+    /// If [canonical](KmerLookupIndex::canonical) is set, a k-mer is looked up in both
+    /// orientations, and the colex rank is that of the orientation found (if both are in the index,
+    /// either of them).
     pub fn streaming_search(&self, queries: &[&[u8]]) -> Vec<Vec<Option<usize>>> {
         // 32 reads in flight, their searches from scratch 16 at a time
         const READS: usize = 32;
         const BATCH_SIZE: usize = 16;
-        assert!(!self.canonical, "searching both orientations is not supported yet");
         let k = self.k;
         let mut result: Vec<Vec<Option<usize>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
+        if self.canonical {
+            let rcs: Vec<Vec<u8>> = queries.iter().map(|q| {
+                let mut rc = q.to_vec();
+                crate::util::reverse_complement_in_place(&mut rc);
+                rc
+            }).collect();
+            both_orientations_kmers_queued::<SS, &[u8], READS, BATCH_SIZE>(self.sbwt, self.sufgroups, queries, &rcs, |r, s, x| {
+                result[r][s] = Some(x);
+            });
+            return result;
+        }
         restart_kmers_queued_fskip::<SS, &[u8], READS, BATCH_SIZE>(self.sbwt, self.sufgroups, queries, |r, s, x| {
             result[r][s] = Some(x);
         });
@@ -708,6 +721,611 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: us
     }
 }
 
+// What a read of both_orientations_kmers_queued is doing (its steps).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunsPhase {
+    // Forward run: window `cur` of the read, up to `hi`.
+    Forward,
+    // Reverse run from the last window of the read down to `stop` (once per read).
+    ReverseEnd,
+    // Is the reverse complement of window `f` (not found forward) in the index?
+    RcCheck,
+    // Galloping for the right end of the reverse run starting at `f`: probe at `probe`.
+    Gallop,
+    // Bisection between `last` (found reverse-complemented) and `bound` (not): probe at `probe`.
+    Bisect,
+    // Reverse run from `e` down to `stop` = `f`.
+    ReverseMiddle,
+    // Skip: the reverse complements of windows `f..=skip_end` are not in the index; their
+    // forward k-mers are searched from `skip_end` down to `bf_lo` (`skip_low`, or the start of a
+    // range left by a gap), window `cur` now.
+    Skip,
+    // With the left gallop: window `bf_w` of the skip was found; galloping to
+    // the left for the first window of its run, probe at `probe` ...
+    SkipGallop,
+    // ... bisection between `left` and `run_s`, probe at `probe` ...
+    SkipBisect,
+    // ... and the continuations from `run_s` towards `bf_w`, window `cur` now.
+    SkipCont,
+}
+
+// The state of one read in flight in both_orientations_kmers_queued.
+struct RunsSlot<'a> {
+    read: &'a [u8],
+    rc: &'a [u8],
+    r: usize, // Index of the read
+    m: usize, // Number of windows
+    phase: RunsPhase,
+    first: bool, // The reverse run from the end has not been done yet
+    cur: usize,  // Window of the current run
+    hi: usize,   // End of the current range of windows
+    stop: usize, // Last window of the current reverse run
+    pos: usize,  // Next window of the current range after a reverse run in the middle
+    f: usize,
+    e: usize,
+    last: usize,
+    last_x: usize, // Colex rank of the reverse complement of window `last`
+    bound: usize,
+    probe: usize,
+    d: usize,
+    skip_end: usize,
+    skip_low: usize, // f, or f + 1 if window f is known not to be found forward
+    run_x: Option<usize>, // Colex rank of window `skip_end` if found forward in the skip
+    bf_lo: usize, // The left gallop: first window of the range being decided,
+    bf_w: usize,  // the found window whose run is being looked for, and its rank,
+    bf_x: usize,
+    run_s: usize, // the first window of the run found so far, and its rank,
+    run_s_x: usize,
+    left: usize, // the first window not known absent left of run_s,
+    absent: Option<(usize, usize)>, // the rightmost failed probe and its length,
+    pending: Vec<(usize, usize)>, // ranges left by a failed continuation in a run
+    x: usize, // Colex rank of the k-mer before a continuation
+    search_rc: bool, // The pending search from scratch is of the reverse complement ...
+    search_win: usize, // ... at this window of the read or the reverse complement
+    table_idx: Option<usize>, // Prefix lookup table index of the pending search
+    stack: Vec<(usize, usize)>, // Ranges of windows still to be processed (step 3)
+}
+
+// The reads in flight of both_orientations_kmers_queued and their transitions.
+struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const READS: usize> {
+    sbwt: &'s SbwtIndex<SS>,
+    k: usize,
+    p: usize,
+    slots: [RunsSlot<'a>; READS],
+    reads: &'a [R],
+    rcs: &'a [Vec<u8>],
+    next_read: usize,
+    active: u64,
+    cont: u64,
+    group: u64,
+    waiting: u64,
+    on_kmer: F,
+}
+
+impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const READS: usize> RunsQueue<'a, 's, SS, R, F, READS> {
+    // The next character of the continuing run of slot q (its current window is `cur`).
+    #[inline]
+    fn cont_char(&self, q: usize) -> usize {
+        let s = &self.slots[q];
+        let c = match s.phase {
+            RunsPhase::Forward | RunsPhase::SkipCont => s.read[s.cur + self.k - 1],
+            _ => s.rc[s.m - 1 - s.cur + self.k - 1],
+        };
+        ACGT_TO_0123[c as usize] as usize
+    }
+
+    // Slot q continues its run at window `cur` from k-mer x.
+    #[inline]
+    fn start_cont(&mut self, q: usize, x: usize) {
+        self.slots[q].x = x;
+        self.cont |= 1 << q;
+        let c = self.cont_char(q);
+        if c < 4 {
+            self.sbwt.prefetch_lf_step_interval(&(x..x + 1), c);
+        }
+    }
+
+    // Slot q waits for a search from scratch of window `win` of the read or its reverse
+    // complement; the table entry is prefetched.
+    #[inline]
+    fn start_search(&mut self, q: usize, rc: bool, win: usize) {
+        let p = self.p;
+        let s = &mut self.slots[q];
+        (s.search_rc, s.search_win) = (rc, win);
+        if p > 0 {
+            let seq = if rc { s.rc } else { s.read };
+            s.table_idx = table_index(seq, win, p);
+            if let Some(idx) = s.table_idx {
+                crate::util::prefetch_read(self.sbwt.get_lookup_table().ranges.as_ptr().wrapping_add(idx));
+            }
+        }
+        self.waiting |= 1 << q;
+    }
+
+    // Puts the next read with at least one k-mer into slot q.
+    fn load(&mut self, q: usize) {
+        let k = self.k;
+        while self.next_read < self.reads.len() && self.reads[self.next_read].as_ref().len() < k {
+            self.next_read += 1;
+        }
+        if self.next_read == self.reads.len() {
+            self.active &= !(1 << q);
+            return;
+        }
+        let r = self.next_read;
+        self.next_read += 1;
+        let s = &mut self.slots[q];
+        (s.read, s.rc, s.r) = (self.reads[r].as_ref(), &self.rcs[r], r);
+        s.m = s.read.len() - k + 1;
+        (s.phase, s.first, s.cur, s.hi) = (RunsPhase::Forward, true, 0, s.m);
+        s.stack.clear();
+        s.pending.clear();
+        self.active |= 1 << q;
+        self.start_search(q, false, 0);
+    }
+
+    // Forward run of slot q from window `pos` of its range, or the next range.
+    fn forward_from(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        if s.pos < s.hi {
+            (s.phase, s.cur) = (RunsPhase::Forward, s.pos);
+            let pos = s.pos;
+            self.start_search(q, false, pos);
+        } else {
+            self.next_range(q);
+        }
+    }
+
+    // Slot q checks the reverse complement of window f: one not found forward, or (if
+    // `fwd_unknown`) the window after a skip, whose forward k-mer is then searched in the next
+    // skip (a forward search first would only show windows to its left absent).
+    fn rc_check(&mut self, q: usize, f: usize, fwd_unknown: bool) {
+        let s = &mut self.slots[q];
+        (s.phase, s.f) = (RunsPhase::RcCheck, f);
+        s.skip_low = if fwd_unknown { f } else { f + 1 };
+        let win = s.m - 1 - f;
+        self.start_search(q, true, win);
+    }
+
+    // The next range of slot q (its first window is not found forward), or the next read.
+    fn next_range(&mut self, q: usize) {
+        match self.slots[q].stack.pop() {
+            Some((lo, hi)) => {
+                self.slots[q].hi = hi;
+                self.rc_check(q, lo, false);
+            }
+            None => self.load(q),
+        }
+    }
+
+    fn gallop(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        let t = s.f + s.d;
+        if t < s.hi {
+            (s.phase, s.probe) = (RunsPhase::Gallop, t);
+            let win = s.m - 1 - t;
+            self.start_search(q, true, win);
+        } else {
+            s.bound = s.hi;
+            self.bisect(q);
+        }
+    }
+
+    fn bisect(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        if s.bound - s.last > 1 {
+            let mid = s.last + (s.bound - s.last) / 2;
+            (s.phase, s.probe) = (RunsPhase::Bisect, mid);
+            let win = s.m - 1 - mid;
+            self.start_search(q, true, win);
+        } else {
+            // The reverse run from e = last down to f, starting from the probe that found e.
+            (s.phase, s.e, s.stop) = (RunsPhase::ReverseMiddle, s.last, s.f);
+            let (r, e, x, f) = (s.r, s.last, s.last_x, s.f);
+            (self.on_kmer)(r, e, x);
+            if e == f {
+                self.after_reverse_middle(q);
+            } else {
+                self.slots[q].cur = e - 1;
+                self.start_cont(q, x);
+            }
+        }
+    }
+
+    fn after_reverse_middle(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        s.pos = s.e + 1;
+        self.forward_from(q);
+    }
+
+    // The end of the skip of slot q: the forward run continues from window `skip_end` if it was
+    // found forward, otherwise the reverse complement of the next window is checked.
+    fn after_skip(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        let next = s.skip_end + 1;
+        match s.run_x {
+            Some(x) if next < s.hi => {
+                (s.phase, s.cur) = (RunsPhase::Forward, next);
+                self.start_cont(q, x);
+            }
+            None if next < s.hi => self.rc_check(q, next, true),
+            _ => self.next_range(q),
+        }
+    }
+
+    // The left gallop of slot q from the found window `bf_w`: the next probe, or the bisection.
+    fn skip_gallop(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        if s.bf_w - s.bf_lo >= s.d {
+            (s.phase, s.probe) = (RunsPhase::SkipGallop, s.bf_w - s.d);
+            let probe = s.probe;
+            self.start_search(q, false, probe);
+        } else {
+            s.left = s.bf_lo;
+            self.skip_bisect(q);
+        }
+    }
+
+    // The next bisection probe of slot q, or the continuations from the first window of the run.
+    fn skip_bisect(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        if s.left < s.run_s {
+            let mid = s.left + (s.run_s - s.left) / 2;
+            (s.phase, s.probe) = (RunsPhase::SkipBisect, mid);
+            self.start_search(q, false, mid);
+            return;
+        }
+        let (r, rs, rx, w) = (s.r, s.run_s, s.run_s_x, s.bf_w);
+        (self.on_kmer)(r, rs, rx);
+        if rs + 1 < w {
+            let s = &mut self.slots[q];
+            (s.phase, s.cur) = (RunsPhase::SkipCont, rs + 1);
+            self.start_cont(q, rx);
+        } else {
+            if rs < w {
+                let x = self.slots[q].bf_x;
+                (self.on_kmer)(r, w, x);
+            }
+            self.skip_after_run(q);
+        }
+    }
+
+    // Slot q has decided the run ending at `bf_w`: the search goes on left of the windows the
+    // failed probe next to it showed absent, or the range is done.
+    fn skip_after_run(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        if let Some((a, l)) = s.absent {
+            let c = (a + l).saturating_sub(self.k);
+            if c > s.bf_lo {
+                (s.phase, s.cur) = (RunsPhase::Skip, c - 1);
+                self.start_search(q, false, c - 1);
+                return;
+            }
+        }
+        self.skip_range_done(q);
+    }
+
+    // The range of the skip of slot q is decided: the next range left by a gap, or the end of the skip.
+    fn skip_range_done(&mut self, q: usize) {
+        let s = &mut self.slots[q];
+        match s.pending.pop() {
+            Some((lo, hi)) => {
+                (s.phase, s.bf_lo, s.cur) = (RunsPhase::Skip, lo, hi);
+                self.start_search(q, false, hi);
+            }
+            None => self.after_skip(q),
+        }
+    }
+
+    // The result of the pending continuation or search from scratch of slot q: the colex rank,
+    // or Err(l) if the first l characters of the k-mer are in no k-mer of the index (l = k for a
+    // failed continuation).
+    fn handle(&mut self, q: usize, res: Result<usize, usize>) {
+        let s = &mut self.slots[q];
+        match s.phase {
+            RunsPhase::Forward => match res {
+                Ok(x) => {
+                    let (r, cur) = (s.r, s.cur);
+                    (self.on_kmer)(r, cur, x);
+                    let s = &mut self.slots[q];
+                    if cur + 1 == s.hi {
+                        self.next_range(q);
+                    } else {
+                        s.cur = cur + 1;
+                        self.start_cont(q, x);
+                    }
+                }
+                Err(_) => {
+                    let f = s.cur;
+                    if s.first {
+                        s.first = false;
+                        (s.phase, s.stop, s.cur) = (RunsPhase::ReverseEnd, f, s.m - 1);
+                        self.start_search(q, true, 0);
+                    } else {
+                        self.rc_check(q, f, false);
+                    }
+                }
+            },
+            RunsPhase::ReverseEnd | RunsPhase::ReverseMiddle => {
+                let end = s.phase == RunsPhase::ReverseEnd;
+                match res {
+                    Ok(x) => {
+                        let (r, cur, stop) = (s.r, s.cur, s.stop);
+                        (self.on_kmer)(r, cur, x);
+                        if cur == stop {
+                            if end { self.next_range(q) } else { self.after_reverse_middle(q) }
+                        } else {
+                            self.slots[q].cur = cur - 1;
+                            self.start_cont(q, x);
+                        }
+                    }
+                    Err(_) => {
+                        // Window g is found in neither orientation if it is the window where the
+                        // forward run stopped; otherwise the windows stop..=g are left for later.
+                        let g = s.cur;
+                        if g > s.stop {
+                            s.stack.push((s.stop, g + 1));
+                        }
+                        if end { self.next_range(q) } else { self.after_reverse_middle(q) }
+                    }
+                }
+            }
+            RunsPhase::RcCheck => match res {
+                Err(l) => {
+                    // The reverse complements of windows f..=r contain the first l characters of
+                    // that of window f, so none of them is in the index (see
+                    // both_orientations_kmers_queued); their forward k-mers are searched from r down.
+                    let r = (s.f + self.k - l).min(s.hi - 1);
+                    (s.skip_end, s.run_x, s.bf_lo) = (r, None, s.skip_low);
+                    if r >= s.skip_low {
+                        (s.phase, s.cur) = (RunsPhase::Skip, r);
+                        self.start_search(q, false, r);
+                    } else {
+                        self.after_skip(q);
+                    }
+                }
+                Ok(x) => {
+                    (s.last, s.last_x, s.bound, s.d) = (s.f, x, s.hi, 1);
+                    self.gallop(q);
+                }
+            },
+            RunsPhase::Gallop => match res {
+                Ok(x) => {
+                    (s.last, s.last_x) = (s.probe, x);
+                    s.d = 2 * s.d + 1;
+                    self.gallop(q);
+                }
+                Err(_) => {
+                    s.bound = s.probe;
+                    self.bisect(q);
+                }
+            },
+            RunsPhase::Bisect => {
+                match res {
+                    Ok(x) => (s.last, s.last_x) = (s.probe, x),
+                    Err(_) => s.bound = s.probe,
+                }
+                self.bisect(q);
+            }
+            RunsPhase::Skip => {
+                let (w, low) = (s.cur, s.bf_lo);
+                match res {
+                    // A window found starts the gallop to the left end of its run.
+                    Ok(x) => {
+                        if w == s.skip_end {
+                            s.run_x = Some(x);
+                        }
+                        (s.bf_w, s.bf_x, s.run_s, s.run_s_x, s.absent, s.d) = (w, x, w, x, None, 1);
+                        self.skip_gallop(q);
+                    }
+                    // Windows w + l - k..=w contain the first l characters of window w.
+                    Err(l) => {
+                        let c = (w + l).saturating_sub(self.k);
+                        if c > low {
+                            self.slots[q].cur = c - 1;
+                            self.start_search(q, false, c - 1);
+                        } else {
+                            self.skip_range_done(q);
+                        }
+                    }
+                }
+            }
+            RunsPhase::SkipGallop => {
+                match res {
+                    Ok(x) => {
+                        (s.run_s, s.run_s_x) = (s.probe, x);
+                        s.d = 2 * s.d + 1;
+                        self.skip_gallop(q);
+                    }
+                    Err(l) => {
+                        (s.absent, s.left) = (Some((s.probe, l)), s.probe + 1);
+                        self.skip_bisect(q);
+                    }
+                }
+            }
+            RunsPhase::SkipBisect => {
+                match res {
+                    Ok(x) => (s.run_s, s.run_s_x) = (s.probe, x),
+                    Err(l) => (s.absent, s.left) = (Some((s.probe, l)), s.probe + 1),
+                }
+                self.skip_bisect(q);
+            }
+            RunsPhase::SkipCont => {
+                let (r, cur, w) = (s.r, s.cur, s.bf_w);
+                match res {
+                    Ok(x) => {
+                        (self.on_kmer)(r, cur, x);
+                        if cur + 1 == w {
+                            let bx = self.slots[q].bf_x;
+                            (self.on_kmer)(r, w, bx);
+                            self.skip_after_run(q);
+                        } else {
+                            self.slots[q].cur = cur + 1;
+                            self.start_cont(q, x);
+                        }
+                    }
+                    Err(_) => {
+                        // A gap the probes missed: windows cur + 1..w are decided later.
+                        if cur + 1 < w {
+                            s.pending.push((cur + 1, w - 1));
+                        }
+                        let bx = s.bf_x;
+                        (self.on_kmer)(r, w, bx);
+                        self.skip_after_run(q);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The k-mers of reads looked up in both orientations, for an index that may have a k-mer in one
+// orientation only (a one-orientation index). `rcs[r]` must be the reverse complement of
+// `reads[r]`; window `i` of a read (its k-mer starting at `i`) is window `m - 1 - i` of its reverse
+// complement, where `m` is the number of windows. Calls `on_kmer(r, i, x)` exactly once for every
+// window `i` of read `r` whose k-mer or its reverse complement is in the index, with `x` the colex
+// rank of the one found (windows not in order). The method of the RECOMB prototype ("runs").
+//
+// On a one-orientation index a read alternates between runs of windows found forward and runs
+// found reverse-complemented, and the runs are long (the reorientation joins consecutive unitigs).
+// Searching both orientations of every window costs a failing search for half the windows;
+// instead the read is covered by runs:
+// 1. Forward run: from the first unresolved window, search forward (a search from scratch, then
+//    continuations) until a window is not found, at `f`.
+// 2. Reverse run at the end: the first time, search the reverse complement from the last window
+//    of the read backwards (forward in the reverse complement) until a window is not found. If the
+//    read has one orientation switch, the two runs meet and the read is done, with two failing
+//    windows.
+// 3. Reverse runs in the middle: window `f` is not found forward; if its reverse complement is not
+//    in the index either, it is not found. Otherwise it starts a run of windows found
+//    reverse-complemented, which can only be followed from its right end (the SBWT extends to the
+//    right, and moving right in the read is moving left in its reverse complement). Its right end
+//    `e` is found by galloping (the reverse complements of windows `f + 1, f + 3, f + 7, ...`
+//    searched from scratch until one is not found), then bisection; then the reverse complement is
+//    searched from `e` back to `f` with continuations, and step 1 continues at `e + 1`. If that
+//    search fails early (the run had a gap, so the bisection was misled), the windows left are
+//    processed again the same way.
+// 4. Skip: if the reverse complement of window `f` fails after `l` characters, the reverse
+//    complements of windows `f..=r`, `r = f + k - l`, are not in the index either; their forward
+//    k-mers are searched from `r` down (each failure skipping further left), and a window found
+//    starts a gallop to the left end of its run of found windows, which is then covered by
+//    continuations instead of a search from scratch per window. If window `r` is found forward, the
+//    forward run continues from it with continuations; otherwise the reverse complement of window
+//    `r + 1` is checked next, before its forward k-mer (in a stretch absent in both orientations,
+//    two searches per skip).
+//
+// Many reads at once, as in restart_kmers_queued_fskip: up to READS reads are in flight, each
+// doing these steps as a small state machine (RunsQueue). In each round, every read in a run does
+// its continuation (prefetched when it was set up; from the suffix group in the next round if the
+// direct extension fails, with the marks prefetched). Every search from scratch (the start of a
+// run, a probe of a gallop or bisection) waits in a queue with its prefix lookup table entry
+// prefetched, and whenever at least BATCH_SIZE reads wait, BATCH_SIZE of them are searched
+// together with SbwtIndex::search_mini_batch_from_len; when fewer wait and no read can continue,
+// they are searched one at a time. Requires BATCH_SIZE <= READS <= 64.
+#[allow(non_snake_case)]
+fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize, const BATCH_SIZE: usize>(
+    sbwt: &SbwtIndex<SS>,
+    marks: &Sufgroups,
+    reads: &'a [R],
+    rcs: &'a [Vec<u8>],
+    on_kmer: impl FnMut(usize, usize, usize),
+) {
+    assert!(BATCH_SIZE <= READS && READS <= 64, "requires BATCH_SIZE <= READS <= 64");
+    assert_eq!(reads.len(), rcs.len());
+    let (n, k) = (sbwt.n_sets(), sbwt.k());
+    let table = sbwt.get_lookup_table();
+    let p = table.prefix_length;
+    assert!(p <= k, "the prefix lookup table is longer than k");
+    let extend = |I: &Range<usize>, c: usize| sbwt.lf_step(I.start, c)..sbwt.lf_step(I.end, c);
+    let empty: &[u8] = &[];
+    let mut queue = RunsQueue::<SS, R, _, READS> {
+        sbwt,
+        k,
+        p,
+        slots: std::array::from_fn(|_| RunsSlot {
+            read: empty, rc: empty, r: 0, m: 0, phase: RunsPhase::Forward, first: true, cur: 0, hi: 0, stop: 0, pos: 0,
+            f: 0, e: 0, last: 0, last_x: 0, bound: 0, probe: 0, d: 0, skip_end: 0, skip_low: 0, run_x: None, bf_lo: 0, bf_w: 0, bf_x: 0, run_s: 0, run_s_x: 0, left: 0, absent: None,
+            pending: Vec::new(), x: 0, search_rc: false, search_win: 0, table_idx: None, stack: Vec::new(),
+        }),
+        reads,
+        rcs,
+        next_read: 0,
+        active: 0,
+        cont: 0,
+        group: 0,
+        waiting: 0,
+        on_kmer,
+    };
+    // Starting interval of the pending search of slot q (from the table) and the rest of its k-mer.
+    fn start_of<'a>(s: &RunsSlot<'a>, ranges: &[Range<usize>], n: usize, p: usize, k: usize) -> (Range<usize>, &'a [u8]) {
+        let seq = if s.search_rc { s.rc } else { s.read };
+        let I = if p == 0 { 0..n } else { s.table_idx.map_or(0..0, |idx| ranges[idx].clone()) };
+        (I, &seq[s.search_win + p..s.search_win + k])
+    }
+
+    for q in 0..READS {
+        queue.load(q);
+    }
+    while queue.active != 0 {
+        // One continuation round.
+        let mut to_visit = queue.cont;
+        while to_visit != 0 {
+            let q = to_visit.trailing_zeros() as usize;
+            to_visit &= to_visit - 1;
+            let x = queue.slots[q].x;
+            let c = queue.cont_char(q);
+            let J = if c >= 4 {
+                0..0
+            } else if queue.group & (1 << q) != 0 {
+                queue.group &= !(1 << q);
+                extend(&marks.group(x), c)
+            } else {
+                let J = extend(&(x..x + 1), c);
+                if J.is_empty() {
+                    // Not this k-mer: try its suffix group in the next round.
+                    queue.group |= 1 << q;
+                    marks.prefetch(x);
+                    continue;
+                }
+                J
+            };
+            queue.cont &= !(1 << q);
+            queue.handle(q, if J.is_empty() { Err(k) } else { Ok(J.start) });
+        }
+        // Searches from scratch.
+        if queue.waiting.count_ones() as usize >= BATCH_SIZE {
+            let mut slots = [0_usize; BATCH_SIZE];
+            for slot in slots.iter_mut() {
+                *slot = queue.waiting.trailing_zeros() as usize;
+                queue.waiting &= queue.waiting - 1;
+            }
+            let results = {
+                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| start_of(&queue.slots[slots[i]], &table.ranges, n, p, k));
+                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_mini_batch_from_len(intervals, &patterns)
+            };
+            // A k-mer whose p-mer is not in the table counts as failing after p characters (it
+            // may fail earlier, which only means that fewer windows are skipped).
+            for (i, result) in results.into_iter().enumerate() {
+                queue.handle(slots[i], result.map(|I| I.start).map_err(|n| p + n));
+            }
+        } else if queue.cont == 0 {
+            let mut to_visit = queue.waiting;
+            queue.waiting = 0;
+            while to_visit != 0 {
+                let q = to_visit.trailing_zeros() as usize;
+                to_visit &= to_visit - 1;
+                let result = {
+                    let (I, rest) = start_of(&queue.slots[q], &table.ranges, n, p, k);
+                    search_from_len(sbwt, I, rest)
+                };
+                queue.handle(q, result.map(|I| I.start).map_err(|n| p + n));
+            }
+        }
+    }
+}
+
 // Index of the p-mer `read[s..s + p]` in the prefix lookup table (as in
 // PrefixLookupTable::lookup), or None if it contains a character that is not A, C, G or T.
 #[inline]
@@ -817,6 +1435,102 @@ mod tests {
             let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true)
                 .subset_seq::<crate::SubsetCorrectionSets>().run().0;
             check(&correction_sets, &sufgroups, &queries, "correction sets");
+        }
+    }
+
+    // streaming_search in both orientations (a one-orientation index, or both_orientations()):
+    // exactly the windows whose k-mer or its reverse complement is in the index, with the colex
+    // rank of one of them. Reads are mosaics of pieces of the indexed sequences in either
+    // orientation (orientation switches inside a read, reverse runs in the middle and at the end),
+    // with substitutions, random pieces and an N; indexes with one orientation, with reverse
+    // complements, and with some sequences in both orientations; several index types, k, and
+    // prefix lookup table lengths.
+    #[test]
+    fn streaming_search_both_orientations() {
+        use rand::{Rng, SeedableRng};
+        let rc_of = |s: &[u8]| { let mut r = s.to_vec(); crate::util::reverse_complement_in_place(&mut r); r };
+        let seqs: Vec<Vec<u8>> = (0..6_u64).map(|i| crate::util::gen_random_dna_string(300 + 31 * i as usize, 155 + i)).collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+        let mut reads: Vec<Vec<u8>> = vec![vec![], b"ACG".to_vec()];
+        for i in 0..200 {
+            let mut read = Vec::new();
+            for _ in 0..rng.gen_range(1, 5) {
+                let seq = &seqs[rng.gen_range(0, seqs.len())];
+                let len = rng.gen_range(10, 120);
+                let start = rng.gen_range(0, seq.len() - len);
+                let piece = seq[start..start + len].to_vec();
+                match rng.gen_range(0, 6) {
+                    0 | 1 => read.extend(piece),
+                    2 | 3 => read.extend(rc_of(&piece)),
+                    4 => read.extend(crate::util::gen_random_dna_string(len, 3000 + i as u64)),
+                    _ => {
+                        let mut piece = if rng.gen::<bool>() { piece } else { rc_of(&piece) };
+                        for c in piece.iter_mut() {
+                            if rng.gen::<f64>() < 0.03 {
+                                *c = b"ACGT"[rng.gen_range(0, 4)];
+                            }
+                        }
+                        read.extend(piece);
+                    }
+                }
+            }
+            if i % 17 == 0 && read.len() > 2 {
+                let j = read.len() / 2;
+                read[j] = b'N';
+            }
+            reads.push(read);
+        }
+        let queries: Vec<&[u8]> = reads.iter().map(|r| r.as_slice()).collect();
+
+        fn check<SS: SubsetSeq>(lookup: KmerLookupIndex<SS>, queries: &[&[u8]], name: &str) {
+            assert!(lookup.canonical);
+            let (sbwt, k) = (lookup.sbwt, lookup.k);
+            let result = lookup.streaming_search(queries);
+            assert_eq!(result.len(), queries.len());
+            for (read, ranks) in queries.iter().zip(result.iter()) {
+                assert_eq!(ranks.len(), (read.len() + 1).saturating_sub(k));
+                for (w, rank) in ranks.iter().enumerate() {
+                    let kmer = &read[w..w + k];
+                    let mut rc = kmer.to_vec();
+                    crate::util::reverse_complement_in_place(&mut rc);
+                    let (f, b) = (sbwt.search(kmer).map(|I| I.start), sbwt.search(&rc).map(|I| I.start));
+                    match rank {
+                        None => assert!(f.is_none() && b.is_none(), "{}, k = {}, window {} of {}", name, k, w, String::from_utf8_lossy(read)),
+                        Some(x) => assert!(f == Some(*x) || b == Some(*x), "{}, k = {}, window {} of {}", name, k, w, String::from_utf8_lossy(read)),
+                    }
+                }
+            }
+        }
+        // Some sequences in both orientations
+        let mut redundant = seqs.clone();
+        redundant.push(rc_of(&seqs[0]));
+        redundant.push(rc_of(&seqs[3][50..200]));
+        for k in [5, 21, 31, 32] {
+            for p in [0, 4, 8].into_iter().filter(|&p| p <= k) { // The method needs p <= k
+                let (mut one, _, one_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run_with_sufgroups();
+                one.set_lookup_table(crate::PrefixLookupTable::new(&one, p));
+                let name = format!("one orientation, p = {}", p);
+                check(KmerLookupIndex::new(&one, &one_sufgroups), &queries, &name);
+                // Batches of fewer reads than are in flight (32), fewer than a mini batch (16), and
+                // just over 32
+                for n_reads in [1, 2, 15, 16, 31, 32, 33, 50] {
+                    for start in [0, 2, 40] {
+                        check(KmerLookupIndex::new(&one, &one_sufgroups), &queries[start..start + n_reads], &format!("{}, {} reads from {}", name, n_reads, start));
+                    }
+                }
+                let (mut full, _, full_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
+                full.set_lookup_table(crate::PrefixLookupTable::new(&full, p));
+                check(KmerLookupIndex::new(&full, &full_sufgroups).both_orientations(), &queries, &format!("reverse complements, p = {}", p));
+                let (mut red, _, red_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).one_orientation(true).run_with_sufgroups();
+                red.set_lookup_table(crate::PrefixLookupTable::new(&red, p));
+                check(KmerLookupIndex::new(&red, &red_sufgroups), &queries, &format!("some in both orientations, p = {}", p));
+            }
+            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+                .subset_seq::<crate::SubsetInterleavedMatrix>().run_with_sufgroups();
+            check(KmerLookupIndex::new(&interleaved.0, &interleaved.2), &queries, "interleaved matrix");
+            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+                .subset_seq::<crate::SubsetCorrectionSets>().run_with_sufgroups();
+            check(KmerLookupIndex::new(&correction_sets.0, &correction_sets.2), &queries, "correction sets");
         }
     }
 
