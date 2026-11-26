@@ -240,6 +240,7 @@ where
         let streaming_index = crate::MatchingStatisticsIndex {
             extend_right: self.sbwt,
             support: self.pnsv,
+            canonical: false,
             n: self.sbwt.n_sets(),
             k: self.sbwt.k(),
         };

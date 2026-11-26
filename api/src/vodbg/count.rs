@@ -821,6 +821,7 @@ mod tests {
         let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
             support: &pnsv_tuned,
+            canonical: false,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -871,6 +872,7 @@ mod tests {
         let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
             support: &pnsv_tuned,
+            canonical: false,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -927,6 +929,7 @@ mod tests {
         let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
             support: &pnsv_tuned,
+            canonical: false,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -999,6 +1002,7 @@ mod tests {
         let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
             support: &pnsv_tuned,
+            canonical: false,
             n: sbwt.n_sets(),
             k: max_k,
         };

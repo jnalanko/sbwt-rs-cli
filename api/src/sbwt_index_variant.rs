@@ -205,7 +205,7 @@ impl SbwtIndexVariant {
     }
 
     pub fn get_streaming_index<'a>(&'a self, lcs: &'a LcsArray) -> MatchingStatisticsIndex<'a, Self, LcsArray> {
-        MatchingStatisticsIndex{support: lcs, extend_right: self, n: self.n_sets(), k: self.k()}
+        MatchingStatisticsIndex{support: lcs, extend_right: self, canonical: self.is_one_orientation(), n: self.n_sets(), k: self.k()}
     }
 
     // &mut self because needs to build select support if it does not exist.

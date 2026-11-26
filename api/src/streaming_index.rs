@@ -56,6 +56,14 @@ pub trait ContractLeft {
 pub struct MatchingStatisticsIndex<'a, E: ExtendRight, C: ContractLeft> {
     pub extend_right: &'a E,
     pub support: &'a C,
+    /// Whether a query is searched in both orientations, as in [crate::KmerLookupIndex]: set for a
+    /// one-orientation index ([SbwtIndex::is_one_orientation]), or with
+    /// [MatchingStatisticsIndex::both_orientations]. Then the match lengths are those of the index
+    /// with the reverse complements of its k-mers added, and the intervals are of either
+    /// orientation (see [MatchingStatisticsIndex::matching_statistics_oriented]). The bounded
+    /// matching statistics, [MatchingStatisticsIndex::matching_statistics_update_step] and
+    /// [MatchingStatisticsIndex::shortest_freq_bound_suffixes] do not support it (they panic).
+    pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize, // Maximum length of a match
 }
@@ -69,8 +77,9 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsIndex<'a, SbwtIndex<SS>, LcsArray> {
 
     /// Create a new streaming index using an SBWT index for right extensions
     /// and an LCS array for left contractions.
+    /// [MatchingStatisticsIndex::canonical] is taken from [SbwtIndex::is_one_orientation].
     pub fn new(sbwt: &'a SbwtIndex<SS>, lcs: &'a LcsArray) -> Self {
-        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, n: sbwt.n_sets(), k: sbwt.k()}
+        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, canonical: sbwt.is_one_orientation(), n: sbwt.n_sets(), k: sbwt.k()}
     }
 
     pub fn k(&self) -> usize {
@@ -275,12 +284,21 @@ impl LcsArray {
 
 impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E, C>{
 
+    /// Search the queries in both orientations, also if the index is not marked as a
+    /// one-orientation index, as [crate::KmerLookupIndex::both_orientations] (see
+    /// [MatchingStatisticsIndex::canonical]).
+    pub fn both_orientations(mut self) -> Self {
+        self.canonical = true;
+        self
+    }
+
     /// Returns an array A of length `query.len()`, where A\[i\] is a pair (d, I) where d is the length of the shortest suffix
     /// of `query[0..=i]` that occurs at most `freq_bound` times in the de Bruijn graph of the k-mers in the index, and
     /// I is the colexicographic interval of that suffix. Such match may not exist, in which case A\[i\] is None.
     /// The algorithm is described in the paper [Finimizers: Variable-length bounded-frequency minimizers for k-mer sets](https://doi.org/10.1101/2024.02.19.580943).
     #[allow(non_snake_case)]
     pub fn shortest_freq_bound_suffixes(&self, query: &[u8], freq_bound: usize) -> Vec<Option<(usize, std::ops::Range<usize>)>> {
+        assert!(!self.canonical, "shortest_freq_bound_suffixes counts occurrences, which needs both intervals on a one-orientation index: not supported in both orientations");
         let mut SFS = vec![None; query.len()];
         let mut I = 0..self.n;
         let mut d = 0_usize; // String length of interval I
@@ -347,6 +365,7 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
     /// d: the current match length
     /// Returns the new match length and new colex interval
     pub fn matching_statistics_update_step(&self, c: u8, mut I: Range<usize>, mut d: usize, length_bound: usize) -> (usize, Range<usize>) {
+        assert!(!self.canonical, "matching_statistics_update_step searches one orientation: not supported in both orientations");
         if !crate::util::is_dna(c) { // Invalid character. Attempting to right-extend would panic, and anyway
             // we would need to contract all the way to the empty string, and that would
             // take a long time with the current LCS-scanning implementation.
@@ -378,13 +397,25 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
     }
 
     /// Returns a [MatchingStatisticsIterator] for streaming the matching statistics.
+    ///
+    /// If [MatchingStatisticsIndex::canonical] is set, the matching statistics in both orientations
+    /// ([MatchingStatisticsIndex::matching_statistics_oriented], without the orientations) are
+    /// computed when the iterator is created, and the iterator hands them out.
     pub fn matching_statistics_iter<'a>(&self, query: &'a [u8]) -> MatchingStatisticsIterator<'index, 'a, E, C> {
+        if self.canonical {
+            let results: Vec<(usize, Range<usize>)> = self.matching_statistics_oriented(query).into_iter().map(|(d, I, _)| (d, I)).collect();
+            let forward = MatchingStatisticsIndex { extend_right: self.extend_right, support: self.support, canonical: false, n: self.n, k: self.k };
+            let mut iter = forward.bounded_matching_statistics_iter(query, usize::MAX);
+            iter.precomputed = Some(results.into_iter());
+            return iter;
+        }
         self.bounded_matching_statistics_iter(query, usize::MAX)
     }
 
     /// Returns a [MatchingStatisticsIterator] for streaming the matching statistics with a given length bound
     /// smaller than [Self::k()]
     pub fn bounded_matching_statistics_iter<'a>(&self, query: &'a [u8], length_bound: usize) -> MatchingStatisticsIterator<'index, 'a, E, C> {
+        assert!(!self.canonical, "bounded matching statistics are not supported in both orientations");
         MatchingStatisticsIterator { 
             colex_range: 0..self.n, 
             match_len: 0, 
@@ -392,10 +423,12 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
             streaming_index: MatchingStatisticsIndex { 
                 extend_right: self.extend_right, 
                 support: self.support, 
+                canonical: self.canonical,
                 n: self.n, k: self.k 
             },
             query,
-            length_bound
+            length_bound,
+            precomputed: None,
         }
     }
 
@@ -429,8 +462,21 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
     /// [MatchingStatisticsIndex::matching_statistics_update_step] does. Only the first contraction
     /// of a character is prefetched: the ones after it mostly find their data in the cache.
     /// The queries that contract in a round go before the ones that extend. No length bound.
-    #[allow(non_snake_case)]
+    ///
+    /// If [MatchingStatisticsIndex::canonical] is set: the matching statistics in both orientations
+    /// ([MatchingStatisticsIndex::matching_statistics_batched_oriented_with], without the
+    /// orientations), each query's results in order, the queries one after another.
     pub fn matching_statistics_batched_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
+        if self.canonical {
+            self.matching_statistics_batched_oriented_with(queries, |r, i, d, interval, _| on_result(r, i, d, interval));
+        } else {
+            self.batched_core(queries, on_result);
+        }
+    }
+
+    // The batched search of matching_statistics_batched_with in the forward orientation only.
+    #[allow(non_snake_case)]
+    fn batched_core(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
         let (n, k) = (self.n, self.k);
         for (b, batch) in queries.chunks(MS_BATCH).enumerate() {
             let base = b * MS_BATCH;
@@ -511,6 +557,102 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
     }
 }
 
+/// Number of queries whose matching statistics in both orientations are computed together (their
+/// own and those of their reverse complements, in one batched search) by
+/// [MatchingStatisticsIndex::matching_statistics_batched_oriented_with].
+const MS_BOTH_GROUP: usize = 1024;
+
+impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
+
+    /// [MatchingStatisticsIndex::matching_statistics] of `query` with the orientation of each
+    /// interval: `(d, I, reverse)`, where `reverse` tells that `I` is the interval of the reverse
+    /// complement of the match. Without [MatchingStatisticsIndex::canonical] `reverse` is always
+    /// false. See [MatchingStatisticsIndex::matching_statistics_batched_oriented_with].
+    pub fn matching_statistics_oriented(&self, query: &[u8]) -> Vec<(usize, Range<usize>, bool)> {
+        let mut results = Vec::with_capacity(query.len());
+        self.matching_statistics_batched_oriented_with(&[query], |_, _, d, interval, reverse| results.push((d, interval.clone(), reverse)));
+        results
+    }
+
+    /// The matching statistics of every query of `queries` with the orientation of each interval,
+    /// given to `on_result(query, position, match_len, interval, reverse)`: each query's results
+    /// in the order of its positions, the queries one after another.
+    ///
+    /// With [MatchingStatisticsIndex::canonical] set, `match_len` at position `i` of a query `Q`
+    /// is the length of the longest suffix P of `Q[..=i]` (at most k) such that P or its reverse
+    /// complement is in the index: the matching statistics of the index with the reverse
+    /// complements of its k-mers added. With `reverse` false, `interval` is that of P; with
+    /// `reverse` true, that of the reverse complement of P (when both are as long, P's). Without
+    /// [MatchingStatisticsIndex::canonical], the results of
+    /// [MatchingStatisticsIndex::matching_statistics_batched_with] with `reverse` false.
+    ///
+    /// In both orientations, `Q` and its reverse complement `R` are searched with the batched
+    /// search, 1024 queries and their reverse complements at a time. P = `Q[i + 1 - l..=i]` has its
+    /// reverse complement at position `|Q| - 1 - i` of `R`, extending to the right; the longest
+    /// match starting at position `s` of `R` ends at the last position `e` whose match in `R`
+    /// starts at `s` or before it (such starts never decrease, so one pass finds them), and its
+    /// interval is that of the match at `e` contracted to the shorter length.
+    #[allow(non_snake_case)]
+    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, bool)) {
+        if !self.canonical {
+            let mut results: Vec<Vec<(usize, Range<usize>)>> = queries.iter().map(|q| Vec::with_capacity(q.len())).collect();
+            // Through the batched search, then in query order
+            for (g, group) in queries.chunks(MS_BOTH_GROUP).enumerate() {
+                let base = g * MS_BOTH_GROUP;
+                self.batched_core(group, |r, _, d, interval| results[base + r].push((d, interval.clone())));
+                for r in 0..group.len() {
+                    for (i, (d, interval)) in std::mem::take(&mut results[base + r]).into_iter().enumerate() {
+                        on_result(base + r, i, d, &interval, false);
+                    }
+                }
+            }
+            return;
+        }
+        for (g, group) in queries.chunks(MS_BOTH_GROUP).enumerate() {
+            let base = g * MS_BOTH_GROUP;
+            let rcs: Vec<Vec<u8>> = group.iter().map(|q| {
+                let mut rc = q.to_vec();
+                crate::util::reverse_complement_in_place(&mut rc);
+                rc
+            }).collect();
+            // The queries of the group, then their reverse complements
+            let both: Vec<&[u8]> = group.iter().copied().chain(rcs.iter().map(|rc| rc.as_slice())).collect();
+            let mut results: Vec<Vec<(usize, Range<usize>)>> = both.iter().map(|q| Vec::with_capacity(q.len())).collect();
+            self.batched_core(&both, |r, _, d, interval| results[r].push((d, interval.clone())));
+            let (forward, reverse) = results.split_at(group.len());
+            for r in 0..group.len() {
+                let (fw, rc) = (&forward[r], &reverse[r]);
+                let m = fw.len();
+                // The longest match starting at each position s of the reverse complement
+                let starts_at = |e: usize| e + 1 - rc[e].0; // Start of the match ending at e
+                let mut from_start = Vec::<(usize, Range<usize>)>::with_capacity(m);
+                let mut last: Option<usize> = None; // The last e whose match starts at s or before
+                for s in 0..m {
+                    while let Some(e) = last.map_or(Some(0), |e| Some(e + 1)).filter(|&e| e < m && starts_at(e) <= s) {
+                        last = Some(e);
+                    }
+                    from_start.push(match last {
+                        Some(e) if e >= s => {
+                            let l = e + 1 - s;
+                            let interval = if l == rc[e].0 { rc[e].1.clone() } else { self.support.contract_left(rc[e].1.clone(), l) };
+                            (l, interval)
+                        }
+                        _ => (0, 0..self.n),
+                    });
+                }
+                for (i, (d, interval)) in fw.iter().enumerate() {
+                    let (l, rc_interval) = &from_start[m - 1 - i];
+                    if *l > *d {
+                        on_result(base + r, i, *l, rc_interval, true);
+                    } else {
+                        on_result(base + r, i, *d, interval, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An iterator that produces values of the matching statistics one by one. Create with [MatchingStatisticsIndex::matching_statistics_iter()]. Useful for
 /// streaming over the matching statistics without having to keep the values in memory all at once.
 /// Using [Iterator::collect] on the iterator will give the same vector as [MatchingStatisticsIndex::matching_statistics].
@@ -526,12 +668,18 @@ pub struct MatchingStatisticsIterator<'a, 'b, E: ExtendRight, C: ContractLeft> {
     // Query
     query: &'b [u8],
     length_bound: usize,
+
+    // The results in both orientations, computed beforehand (MatchingStatisticsIndex::canonical)
+    precomputed: Option<std::vec::IntoIter<(usize, Range<usize>)>>,
 }
 
 impl<E: ExtendRight, C: ContractLeft> Iterator for MatchingStatisticsIterator<'_, '_, E, C> {
     type Item = (usize, Range<usize>); // Left, colex interval
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(results) = self.precomputed.as_mut() {
+            return results.next();
+        }
         if self.query_pos < self.query.len() {
             (self.match_len, self.colex_range) = self.streaming_index.matching_statistics_update_step(self.query[self.query_pos], self.colex_range.clone(), self.match_len, self.length_bound);
             self.query_pos += 1;
@@ -566,7 +714,7 @@ mod tests {
         }
 
         // Test streaming support
-        let SS = MatchingStatisticsIndex::<SbwtIndex::<SubsetMatrix>, LcsArray>{support: &lcs, extend_right: &sbwt, n: sbwt.n_sets(), k: sbwt.k()};
+        let SS = MatchingStatisticsIndex::<SbwtIndex::<SubsetMatrix>, LcsArray>{support: &lcs, extend_right: &sbwt, canonical: false, n: sbwt.n_sets(), k: sbwt.k()};
         let mut I = 0..sbwt.sbwt.len();
         I = SS.extend_right.extend_right(I, b'A') ;
         I = SS.extend_right.extend_right(I, b'G') ;
@@ -708,6 +856,93 @@ mod tests {
                 check(&sbwt, &lcs, &queries, &format!("interleaved matrix, k = {}, rc = {}", k, rc));
             }
         }
+    }
+
+    // Matching statistics in both orientations (a one-orientation index, canonical) have the
+    // lengths of the full index (with the reverse complements), with every method; each interval
+    // is that of the match, or with reverse set that of its reverse complement, in the
+    // one-orientation index, and reverse is set only when the reverse complement gives a longer
+    // match. both_orientations() on a full index changes nothing.
+    #[test]
+    #[allow(non_snake_case)]
+    fn matching_statistics_in_both_orientations() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let seqs: Vec<Vec<u8>> = (0..15).map(|_| (0..rng.gen_range(50, 600)).map(|_| b"ACGT"[rng.gen_range(0, 4)]).collect()).collect();
+        let mut queries: Vec<Vec<u8>> = (0..70).map(|_| {
+            let mut q = Vec::new();
+            while q.len() < 200 {
+                let s = &seqs[rng.gen_range(0, seqs.len())];
+                let len = rng.gen_range(1, 60).min(s.len());
+                let start = rng.gen_range(0, s.len() - len + 1);
+                let mut piece = if rng.gen_bool(0.7) { s[start..start + len].to_vec() } else { (0..len).map(|_| b"ACGT"[rng.gen_range(0, 4)]).collect() };
+                if rng.gen_bool(0.5) {
+                    crate::reverse_complement_in_place(&mut piece);
+                }
+                if rng.gen_bool(0.2) {
+                    let i = rng.gen_range(0, piece.len());
+                    piece[i] = b"ACGT"[rng.gen_range(0, 4)];
+                }
+                q.extend_from_slice(&piece);
+                if rng.gen_bool(0.05) {
+                    q.push(b'N');
+                }
+            }
+            q
+        }).collect();
+        queries[5].clear();
+        queries[6] = b"AC".to_vec();
+        let slices: Vec<&[u8]> = seqs.iter().map(|s| s.as_slice()).collect();
+        let rc = |p: &[u8]| { let mut v = p.to_vec(); crate::reverse_complement_in_place(&mut v); v };
+        for k in [3, 5, 11, 31, 32, 33] {
+            let (full, full_lcs) = BitPackedKmerSortingMem::new_from_slices(&slices, k).add_rev_comp(true).build_lcs(true).run();
+            let full_lcs = full_lcs.unwrap();
+            let (one, one_lcs) = BitPackedKmerSortingMem::new_from_slices(&slices, k).one_orientation(true).build_lcs(true).run();
+            let one_lcs = one_lcs.unwrap();
+            let full_index = MatchingStatisticsIndex::new(&full, &full_lcs);
+            let index = MatchingStatisticsIndex::new(&one, &one_lcs);
+            assert!(index.canonical, "a one-orientation index is searched in both orientations");
+            let forward = MatchingStatisticsIndex { canonical: false, ..index };
+            // The interval of a pattern in the one-orientation index
+            let interval_of = |p: &[u8]| p.iter().fold(0..one.n_sets(), |I, &c| one.extend_right(I, c));
+            let qs: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
+            let batched = index.matching_statistics_batched(&qs);
+            for (r, q) in qs.iter().enumerate() {
+                let expected_lengths: Vec<usize> = full_index.matching_statistics(q).iter().map(|x| x.0).collect();
+                let oriented = index.matching_statistics_oriented(q);
+                assert_eq!(oriented.iter().map(|x| x.0).collect::<Vec<_>>(), expected_lengths, "k = {}, query {}", k, r);
+                let forward_ms = forward.matching_statistics(q);
+                for (i, (d, I, reverse)) in oriented.iter().enumerate() {
+                    let p = &q[i + 1 - d..=i];
+                    if *reverse {
+                        assert!(*d > forward_ms[i].0, "k = {}, query {}, position {}: reverse only when longer", k, r, i);
+                        assert_eq!(*I, interval_of(&rc(p)), "k = {}, query {}, position {}: interval of the reverse complement", k, r, i);
+                    } else {
+                        assert_eq!((*d, I.clone()), forward_ms[i], "k = {}, query {}, position {}: the forward match", k, r, i);
+                    }
+                }
+                let plain: Vec<(usize, Range<usize>)> = oriented.into_iter().map(|(d, I, _)| (d, I)).collect();
+                assert_eq!(index.matching_statistics(q), plain, "k = {}, query {}", k, r);
+                assert_eq!(index.matching_statistics_iter(q).collect::<Vec<_>>(), plain, "k = {}, query {}, iterator", k, r);
+                assert_eq!(batched[r], plain, "k = {}, query {}, batched", k, r);
+            }
+            // both_orientations() on the full index: the same results as without
+            let both = MatchingStatisticsIndex::new(&full, &full_lcs).both_orientations();
+            for q in &qs {
+                let lengths: Vec<usize> = both.matching_statistics(q).iter().map(|x| x.0).collect();
+                assert_eq!(lengths, full_index.matching_statistics(q).iter().map(|x| x.0).collect::<Vec<_>>(), "k = {}, full index in both orientations", k);
+            }
+        }
+    }
+
+    // The methods that do not support both orientations refuse them.
+    #[test]
+    #[should_panic(expected = "bounded matching statistics are not supported in both orientations")]
+    fn bounded_matching_statistics_refuse_both_orientations() {
+        let seqs: Vec<&[u8]> = vec![b"ACGTTGCAAGT"];
+        let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_slices(&seqs, 5).build_lcs(true).run();
+        let lcs = lcs.unwrap();
+        MatchingStatisticsIndex::new(&sbwt, &lcs).both_orientations().bounded_matching_statistics(b"ACGTT", 3);
     }
 
     #[test]
