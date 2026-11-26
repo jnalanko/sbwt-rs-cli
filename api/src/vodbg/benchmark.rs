@@ -2,7 +2,7 @@
 
 #![allow(unused)]
 
-use crate::streaming_index::{ContractLeft, ExtendRight, StreamingIndex};
+use crate::streaming_index::{ContractLeft, ExtendRight, MatchingStatisticsIndex};
 use crate::sbwt_index_variant::SbwtIndexVariant;
 use crate::streaming_index::LcsArray;
 
@@ -36,7 +36,7 @@ pub fn read_sequences<R: std::io::BufRead + 'static + Send + Sync>(reader: R) ->
 }
 
 pub fn benchmark_bms_separate_queries<E, C>(
-    index: &StreamingIndex<'_, E, C>,
+    index: &MatchingStatisticsIndex<'_, E, C>,
     queries: &[Vec<u8>],
     bound: usize,
 ) where

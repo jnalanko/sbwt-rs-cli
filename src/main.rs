@@ -663,7 +663,7 @@ fn non_streaming_search<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, query: &[u8], outpu
 
 // Pushes results to output vector
 #[allow(non_snake_case)]
-fn streaming_search<SS: SubsetSeq>(ss: &StreamingIndex<SbwtIndex<SS>, LcsArray>, k: usize, query: &[u8], output: &mut Vec<Option<usize>>){
+fn streaming_search<SS: SubsetSeq>(ss: &MatchingStatisticsIndex<SbwtIndex<SS>, LcsArray>, k: usize, query: &[u8], output: &mut Vec<Option<usize>>){
     // Query using matching statistics
     let ms = ss.matching_statistics(query);
     for (len, I) in ms.iter().skip(k-1) {
@@ -687,7 +687,7 @@ fn lookup_query<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: Option<LcsArray>, quer
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
 
-    let streaming_index = lcs.as_ref().map(|lcs| StreamingIndex::new(sbwt, lcs)); 
+    let streaming_index = lcs.as_ref().map(|lcs| MatchingStatisticsIndex::new(sbwt, lcs)); 
 
     let start_time = std::time::Instant::now();
     let mut n_query_kmers = 0_usize;
@@ -832,7 +832,7 @@ fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, quer
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
 
-    let streaming_index = StreamingIndex::new(sbwt, lcs);
+    let streaming_index = MatchingStatisticsIndex::new(sbwt, lcs);
 
     let mut total_query_length = 0_usize;
     let mut out_buffer = Vec::<u8>::new();

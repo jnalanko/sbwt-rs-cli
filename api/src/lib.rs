@@ -11,8 +11,8 @@
 //! 
 //! Queries can be further sped up by using the [Longest common suffix array](LcsArray), (see [here](https://link.springer.com/chapter/10.1007/978-3-031-43980-3_1))
 //! taking roughly log(k) bits of space per k-mer. The LCS array also enables the 
-//! computation of [*k-bounded matching statistics*][streaming_index::StreamingIndex::matching_statistics] 
-//! and [*shortest frequency-bounded suffixes*][streaming_index::StreamingIndex::shortest_freq_bound_suffixes]
+//! computation of [*k-bounded matching statistics*][streaming_index::MatchingStatisticsIndex::matching_statistics] 
+//! and [*shortest frequency-bounded suffixes*][streaming_index::MatchingStatisticsIndex::shortest_freq_bound_suffixes]
 //! (both described [here](https://www.biorxiv.org/content/10.1101/2024.02.19.580943v1)).
 //! Two SBWTs can be combined with [set operations](#set-operations): the [union](merge), the
 //! [intersection](intersect) and the [difference](difference)
@@ -49,7 +49,7 @@
 //!
 //! // Query all k-mers of a longer query using k-bounded matching statistics
 //! let lcs = lcs.unwrap(); // Ok because we used build_lcs(true)
-//! let streaming_index = StreamingIndex::new(&sbwt, &lcs);
+//! let streaming_index = MatchingStatisticsIndex::new(&sbwt, &lcs);
 //! let long_query = b"TGATACGTCTTAGTGACTCGTTT";
 //! for (i, (len, range)) in streaming_index.matching_statistics_iter(long_query).enumerate() {
 //!     // Kmer ending at long_query[i] exists iff len == k
@@ -197,7 +197,9 @@ mod builder;
 pub use builder::*;
 
 mod streaming_index;
-pub use streaming_index::{StreamingIndex, LcsArray, MatchingStatisticsIterator, ContractLeft, ExtendRight};
+pub use streaming_index::{MatchingStatisticsIndex, LcsArray, MatchingStatisticsIterator, ContractLeft, ExtendRight};
+#[allow(deprecated)]
+pub use streaming_index::StreamingIndex;
 mod kmer_lookup_index;
 pub use kmer_lookup_index::{KmerLookupIndex, Sufgroups};
 

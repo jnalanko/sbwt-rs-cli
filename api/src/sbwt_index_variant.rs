@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::{LcsArray, PrefixLookupTable, SbwtIndex, StreamingIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, compact_int_vector::CompactIntVector, dbg::Dbg};
+use crate::{LcsArray, PrefixLookupTable, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, compact_int_vector::CompactIntVector, dbg::Dbg};
 
 /// The suffix of the type identifier in the file of an index with exactly one k-mer of every pair
 /// of a k-mer and its reverse complement ([SbwtIndex::is_one_orientation]).
@@ -204,8 +204,8 @@ impl SbwtIndexVariant {
         }
     }
 
-    pub fn get_streaming_index<'a>(&'a self, lcs: &'a LcsArray) -> StreamingIndex<'a, Self, LcsArray> {
-        StreamingIndex{contract_left: lcs, extend_right: self, n: self.n_sets(), k: self.k()}
+    pub fn get_streaming_index<'a>(&'a self, lcs: &'a LcsArray) -> MatchingStatisticsIndex<'a, Self, LcsArray> {
+        MatchingStatisticsIndex{support: lcs, extend_right: self, n: self.n_sets(), k: self.k()}
     }
 
     // &mut self because needs to build select support if it does not exist.

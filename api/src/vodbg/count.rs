@@ -1,6 +1,6 @@
 // Code by Martin Kostadinov.
 
-use crate::{ContractLeft, ExtendRight, SeqStream, StreamingIndex};
+use crate::{ContractLeft, ExtendRight, SeqStream, MatchingStatisticsIndex};
 
 use super::DummyInfo;
 
@@ -42,7 +42,7 @@ impl Counts {
 
     pub fn try_new_default<SS, E, C>(
         sequence_stream: SS,
-        streaming_index: &StreamingIndex<'_, E, C>,
+        streaming_index: &MatchingStatisticsIndex<'_, E, C>,
         dummy_info: &impl DummyInfo
     ) -> Option<Self>
     where 
@@ -55,7 +55,7 @@ impl Counts {
 
     pub fn try_new<SS, E, C>(
         mut sequence_stream: SS,
-        streaming_index: &StreamingIndex<'_, E, C>,
+        streaming_index: &MatchingStatisticsIndex<'_, E, C>,
         #[allow(unused)] dummy_info: &impl DummyInfo,
         sample_distance: usize
     ) -> Option<Self>
@@ -144,7 +144,7 @@ impl Counts {
     /// extra count of the counts which are greater than u8::MAX (i.e. "large counts").
     pub fn try_new_concurrent_with_hashmap<SS, E, C, D>(
         sequence_stream: SS,
-        streaming_index: &StreamingIndex<'_, E, C>,
+        streaming_index: &MatchingStatisticsIndex<'_, E, C>,
         dummy_info: &D,
         sample_distance: usize,
         additional_memory_bound_gb: usize,
@@ -291,7 +291,7 @@ impl Counts {
     #[allow(unused)]
     pub fn try_new_concurrent_two_passes<SS, E, C, D>(
         sequence_stream: SS,
-        streaming_index: &StreamingIndex<'_, E, C>,
+        streaming_index: &MatchingStatisticsIndex<'_, E, C>,
         dummy_info: &D,
         sample_distance: usize,
         additional_memory_bound_gb: usize,
@@ -623,7 +623,7 @@ where SS: SeqStream + Send,
 /// Used in [Counts::try_new_concurrent_with_hashmap].
 fn sequence_consumer_thread_with_hash_map<E, C, D>(
     input: Receiver<Batch>,
-    streaming_index: &StreamingIndex<'_, E, C>,
+    streaming_index: &MatchingStatisticsIndex<'_, E, C>,
     dummy_info: &D,
     sample_distance: usize,
     individual_counts: &[AtomicU8],
@@ -688,7 +688,7 @@ where
 /// Used in [Counts::try_new_concurrent_two_passes].
 fn sequence_consumer_thread_first_pass<E, C, D>(
     input: Receiver<Batch>,
-    streaming_index: &StreamingIndex<'_, E, C>,
+    streaming_index: &MatchingStatisticsIndex<'_, E, C>,
     dummy_info: &D,
     sample_distance: usize,
     individual_counts: &[AtomicU8],
@@ -743,7 +743,7 @@ where
 /// Used in [Counts::try_new_concurrent_two_passes].
 fn sequence_consumer_thread_second_pass<E, C>(
     input: Receiver<Batch>,
-    streaming_index: &StreamingIndex<'_, E, C>,
+    streaming_index: &MatchingStatisticsIndex<'_, E, C>,
     sample_distance: usize,
     individual_counts: &[u8],
     sample_information: &[Sample],
@@ -818,9 +818,9 @@ mod tests {
         let pnsv_tuned = PnsvTuned::new_default(&sbwt, &lcs, max_k);
 
         let sequence_stream = crate::util::VecSeqStream::new(&seqs);
-        let streaming_index = StreamingIndex {
+        let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
-            contract_left: &pnsv_tuned,
+            support: &pnsv_tuned,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -868,9 +868,9 @@ mod tests {
         let pnsv_tuned = PnsvTuned::new_default(&sbwt, &lcs, max_k);
 
         let sequence_stream = crate::util::VecSeqStream::new(&seqs);
-        let streaming_index = StreamingIndex {
+        let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
-            contract_left: &pnsv_tuned,
+            support: &pnsv_tuned,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -924,9 +924,9 @@ mod tests {
 
         let vodbg = vodbg::VoDbg::new(&sbwt, &pnsv_tuned);
 
-        let streaming_index = StreamingIndex {
+        let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
-            contract_left: &pnsv_tuned,
+            support: &pnsv_tuned,
             n: sbwt.n_sets(),
             k: max_k,
         };
@@ -996,9 +996,9 @@ mod tests {
 
         let vodbg = vodbg::VoDbg::new(&sbwt, &pnsv_tuned);
 
-        let streaming_index = StreamingIndex {
+        let streaming_index = MatchingStatisticsIndex {
             extend_right: &sbwt,
-            contract_left: &pnsv_tuned,
+            support: &pnsv_tuned,
             n: sbwt.n_sets(),
             k: max_k,
         };

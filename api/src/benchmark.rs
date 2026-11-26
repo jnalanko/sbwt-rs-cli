@@ -3,7 +3,7 @@
 use rand::{rngs::StdRng, Rng};
 use rand::SeedableRng;
 
-use crate::streaming_index::StreamingIndex;
+use crate::streaming_index::MatchingStatisticsIndex;
 use crate::{sbwt::SbwtIndex, streaming_index::LcsArray, subsetseq::SubsetSeq};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -81,7 +81,7 @@ fn benchmark_streaming_random_query<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &L
     log::info!("Generating {} random sequences of length {}", n_queries, query_len);
     let queries = generate_random_kmers(n_queries, query_len, &mut rng);
 
-    let index = StreamingIndex::new(sbwt, lcs);
+    let index = MatchingStatisticsIndex::new(sbwt, lcs);
 
     log::info!("Querying {} random sequences of length {}", n_queries, query_len);
     let start_time = std::time::Instant::now();

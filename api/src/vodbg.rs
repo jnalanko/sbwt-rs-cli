@@ -237,9 +237,9 @@ where
         if self.counts.is_some() {
             return Ok(());
         }
-        let streaming_index = crate::StreamingIndex {
+        let streaming_index = crate::MatchingStatisticsIndex {
             extend_right: self.sbwt,
-            contract_left: self.pnsv,
+            support: self.pnsv,
             n: self.sbwt.n_sets(),
             k: self.sbwt.k(),
         };
