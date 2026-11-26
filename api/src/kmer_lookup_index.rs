@@ -1326,6 +1326,242 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS
     }
 }
 
+// What a read of lookup_kmers_queued is doing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScratchPhase {
+    // Searching the forward k-mers, from the last window to the first.
+    Forward,
+    // Searching the reverse complements of the windows not found forward, from the first window to the last.
+    Rc,
+}
+
+// The state of one read in flight in lookup_kmers_queued.
+#[derive(Clone, Copy)]
+struct ScratchSlot {
+    r: usize, // Index of the read
+    m: usize, // Number of windows
+    phase: ScratchPhase,
+    w: usize, // Window of the pending search
+    table_idx: Option<usize>, // Prefix lookup table index of the pending search
+}
+
+// The reads in flight of lookup_kmers_queued and their transitions.
+struct ScratchQueue<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize> {
+    sbwt: &'a SbwtIndex<SS>,
+    reads: &'a [R],
+    k: usize,
+    p: usize,
+    both_orientations: bool,
+    slots: [ScratchSlot; READS],
+    rc_bufs: [Vec<u8>; READS], // The reverse complement of the read of the slot (in the Rc phase)
+    result: Vec<Vec<Option<usize>>>,
+    next_read: usize,
+    active: u64,
+    waiting: u64,
+}
+
+impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize> ScratchQueue<'a, SS, R, READS> {
+    // The sequence and window of the pending search of slot q: window w of the read, or for the
+    // reverse complement of window w, window m - 1 - w of the read's reverse complement.
+    #[inline]
+    fn seq_win(&self, q: usize) -> (&[u8], usize) {
+        let s = &self.slots[q];
+        match s.phase {
+            ScratchPhase::Forward => (self.reads[s.r].as_ref(), s.w),
+            ScratchPhase::Rc => (&self.rc_bufs[q], s.m - 1 - s.w),
+        }
+    }
+
+    // Slot q waits for the search of its window; the table entry is prefetched.
+    #[inline]
+    fn enqueue(&mut self, q: usize) {
+        if self.p > 0 {
+            let (seq, win) = self.seq_win(q);
+            let idx = table_index(seq, win, self.p);
+            self.slots[q].table_idx = idx;
+            if let Some(idx) = idx {
+                crate::util::prefetch_read(self.sbwt.get_lookup_table().ranges.as_ptr().wrapping_add(idx));
+            }
+        }
+        self.waiting |= 1 << q;
+    }
+
+    // Puts the next read with at least one k-mer into slot q, starting from its last window.
+    fn load(&mut self, q: usize) {
+        let k = self.k;
+        while self.next_read < self.reads.len() && self.reads[self.next_read].as_ref().len() < k {
+            self.next_read += 1;
+        }
+        if self.next_read == self.reads.len() {
+            self.active &= !(1 << q);
+            return;
+        }
+        let r = self.next_read;
+        self.next_read += 1;
+        let m = self.reads[r].as_ref().len() - k + 1;
+        self.slots[q] = ScratchSlot{r, m, phase: ScratchPhase::Forward, w: m - 1, table_idx: None};
+        self.active |= 1 << q;
+        self.enqueue(q);
+    }
+
+    // The forward k-mers of slot q are decided: the reverse complements of the windows not found,
+    // or the next read.
+    fn start_rc(&mut self, q: usize) {
+        if !self.both_orientations {
+            return self.load(q);
+        }
+        let r = self.slots[q].r;
+        let mut rc = std::mem::take(&mut self.rc_bufs[q]);
+        rc.clear();
+        rc.extend_from_slice(self.reads[r].as_ref());
+        crate::util::reverse_complement_in_place(&mut rc);
+        self.rc_bufs[q] = rc;
+        self.slots[q].phase = ScratchPhase::Rc;
+        self.rc_from(q, 0);
+    }
+
+    // Slot q searches the reverse complement of the first window from `w` on that was not found
+    // forward, or takes the next read.
+    fn rc_from(&mut self, q: usize, mut w: usize) {
+        let (r, m) = (self.slots[q].r, self.slots[q].m);
+        while w < m && self.result[r][w].is_some() {
+            w += 1;
+        }
+        if w >= m {
+            return self.load(q);
+        }
+        self.slots[q].w = w;
+        self.enqueue(q);
+    }
+
+    // The result of the pending search of slot q: the colex rank, or Err(l) if the first l
+    // characters of the k-mer are in no k-mer of the index.
+    fn handle(&mut self, q: usize, res: Result<usize, usize>) {
+        let ScratchSlot{r, phase, w, ..} = self.slots[q];
+        let k = self.k;
+        match (phase, res) {
+            (ScratchPhase::Forward, Ok(x)) => {
+                self.result[r][w] = Some(x);
+                if w == 0 {
+                    self.start_rc(q);
+                } else {
+                    self.slots[q].w = w - 1;
+                    self.enqueue(q);
+                }
+            }
+            // read[w..w + l] is in no k-mer, so neither are windows w + l - k..=w, which contain it
+            (ScratchPhase::Forward, Err(l)) => {
+                let c = (w + l).saturating_sub(k);
+                if c == 0 {
+                    self.start_rc(q);
+                } else {
+                    self.slots[q].w = c - 1;
+                    self.enqueue(q);
+                }
+            }
+            (ScratchPhase::Rc, Ok(x)) => {
+                self.result[r][w] = Some(x);
+                self.rc_from(q, w + 1);
+            }
+            // The first l characters of the reverse complement of window w are in no k-mer, so
+            // neither are the reverse complements of windows w..=w + k - l, which contain them
+            // (moving right in the read is moving left in its reverse complement)
+            (ScratchPhase::Rc, Err(l)) => self.rc_from(q, w + k - l + 1),
+        }
+    }
+}
+
+// For each read, the colex rank of each of its k-mers in order, or None if it is not in the index,
+// with every k-mer searched from scratch (no suffix group marks): the search of SbwtIndex::lookup_kmers.
+//
+// A search of window w that fails after l characters shows that read[w..w + l] is in no k-mer of
+// the index, so neither are the windows w + l - k..=w, which all contain it: windows to the left of
+// w. So the forward k-mers of a read are searched from its last window to its first, and after a
+// failure the search goes on left of those windows; a stretch of windows not in the index then
+// costs about one search per k - l + 1 windows instead of one per window. If both_orientations,
+// the reverse complements of the windows not found forward are then searched in the other
+// direction, from the first window to the last: there a failure after l characters shows the
+// reverse complements of windows w..=w + k - l absent, to the right of w. A window found forward is
+// not searched in the other orientation, so the forward rank is reported if both are in the index.
+//
+// Many reads at once: up to READS reads are in flight, each with one search waiting, its prefix
+// lookup table entry prefetched when it was queued. The searches go out BATCH_SIZE at a time as
+// one mini batch (SbwtIndex::search_mini_batch_from_len), taken in turn from the slots not
+// searched in the previous mini batch, so that their table entries have had time to arrive. With
+// fewer than BATCH_SIZE reads left, the mini batch is padded with repeats of its first search, and
+// a single search is done alone. A lookup table longer than k is not used. Requires
+// BATCH_SIZE <= READS <= 64.
+#[allow(non_snake_case)]
+pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize, const BATCH_SIZE: usize>(
+    sbwt: &SbwtIndex<SS>,
+    reads: &[R],
+    both_orientations: bool,
+) -> Vec<Vec<Option<usize>>> {
+    assert!(BATCH_SIZE <= READS && READS <= 64, "requires BATCH_SIZE <= READS <= 64");
+    let (n, k) = (sbwt.n_sets(), sbwt.k());
+    let table = sbwt.get_lookup_table();
+    let p = if table.prefix_length <= k { table.prefix_length } else { 0 };
+    let result: Vec<Vec<Option<usize>>> = reads.iter().map(|r| vec![None; (r.as_ref().len() + 1).saturating_sub(k)]).collect();
+    let mut queue = ScratchQueue::<SS, R, READS> {
+        sbwt, reads, k, p, both_orientations,
+        slots: [ScratchSlot{r: 0, m: 0, phase: ScratchPhase::Forward, w: 0, table_idx: None}; READS],
+        rc_bufs: std::array::from_fn(|_| Vec::new()),
+        result, next_read: 0, active: 0, waiting: 0,
+    };
+    // Starting interval of the pending search of slot q (from the table) and the rest of its k-mer.
+    fn start_of<'b, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize>(queue: &'b ScratchQueue<SS, R, READS>, q: usize, ranges: &[Range<usize>], n: usize) -> (Range<usize>, &'b [u8]) {
+        let (p, k) = (queue.p, queue.k);
+        let (seq, win) = queue.seq_win(q);
+        let I = if p == 0 { 0..n } else { queue.slots[q].table_idx.map_or(0..0, |idx| ranges[idx].clone()) };
+        (I, &seq[win + p..win + k])
+    }
+
+    for q in 0..READS {
+        queue.load(q);
+    }
+    let mut previous = 0_u64; // The slots of the previous mini batch
+    while queue.active != 0 {
+        let mut candidates = queue.waiting & !previous;
+        if (candidates.count_ones() as usize) < BATCH_SIZE {
+            candidates = queue.waiting;
+        }
+        let count = (candidates.count_ones() as usize).min(BATCH_SIZE);
+        let mut slots = [0_usize; BATCH_SIZE];
+        for slot in slots.iter_mut().take(count) {
+            *slot = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+        }
+        for i in count..BATCH_SIZE {
+            slots[i] = slots[0];
+        }
+        previous = 0;
+        for &q in slots.iter().take(count) {
+            previous |= 1 << q;
+        }
+        queue.waiting &= !previous;
+        if count == 1 {
+            let result = {
+                let (I, rest) = start_of(&queue, slots[0], &table.ranges, n);
+                search_from_len(sbwt, I, rest)
+            };
+            queue.handle(slots[0], result.map(|I| I.start).map_err(|c| p + c));
+        } else {
+            let results = {
+                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| start_of(&queue, slots[i], &table.ranges, n));
+                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_mini_batch_from_len(intervals, &patterns)
+            };
+            // A k-mer whose p-mer is not in the table counts as failing after p characters (it
+            // may fail earlier, which only means that fewer windows are skipped).
+            for (i, result) in results.into_iter().enumerate().take(count) {
+                queue.handle(slots[i], result.map(|I| I.start).map_err(|c| p + c));
+            }
+        }
+    }
+    queue.result
+}
+
 // Index of the p-mer `read[s..s + p]` in the prefix lookup table (as in
 // PrefixLookupTable::lookup), or None if it contains a character that is not A, C, G or T.
 #[inline]
@@ -1531,6 +1767,83 @@ mod tests {
             let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetCorrectionSets>().run_with_sufgroups();
             check(KmerLookupIndex::new(&correction_sets.0, &correction_sets.2), &queries, "correction sets");
+        }
+    }
+
+    // SbwtIndex::lookup_kmers gives for every k-mer the colex rank that SbwtIndex::search gives
+    // (with both_orientations: that of the k-mer, else that of its reverse complement): mosaic
+    // reads of pieces in either orientation, random pieces, substitutions and an N; indexes with
+    // reverse complements, with one orientation and with some sequences in both; several index
+    // types, k (also above 64), prefix lookup table lengths (also longer than k), and numbers of
+    // reads (fewer than a mini batch, for the padded mini batches and the single searches).
+    #[test]
+    fn lookup_kmers_matches_search() {
+        use rand::{Rng, SeedableRng};
+        let rc_of = |s: &[u8]| { let mut r = s.to_vec(); crate::util::reverse_complement_in_place(&mut r); r };
+        let seqs: Vec<Vec<u8>> = (0..6_u64).map(|i| crate::util::gen_random_dna_string(300 + 31 * i as usize, 255 + i)).collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(27);
+        let mut reads: Vec<Vec<u8>> = vec![vec![], b"ACG".to_vec()];
+        for i in 0..150 {
+            let mut read = Vec::new();
+            for _ in 0..rng.gen_range(1, 5) {
+                let seq = &seqs[rng.gen_range(0, seqs.len())];
+                let len = rng.gen_range(10, 150);
+                let start = rng.gen_range(0, seq.len() - len);
+                let piece = seq[start..start + len].to_vec();
+                match rng.gen_range(0, 6) {
+                    0 | 1 => read.extend(piece),
+                    2 | 3 => read.extend(rc_of(&piece)),
+                    4 => read.extend(crate::util::gen_random_dna_string(len, 4000 + i as u64)),
+                    _ => read.extend(piece.iter().map(|&c| if rng.gen::<f64>() < 0.03 { b"ACGT"[rng.gen_range(0, 4)] } else { c })),
+                }
+            }
+            if i % 13 == 0 && read.len() > 2 {
+                let j = read.len() / 2;
+                read[j] = b'N';
+            }
+            reads.push(read);
+        }
+        let queries: Vec<&[u8]> = reads.iter().map(|r| r.as_slice()).collect();
+
+        fn check<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, queries: &[&[u8]], name: &str) {
+            let k = sbwt.k();
+            for both in [false, true] {
+                let result = sbwt.lookup_kmers(queries, both);
+                assert_eq!(result.len(), queries.len());
+                for (read, ranks) in queries.iter().zip(result.iter()) {
+                    let expected: Vec<Option<usize>> = if read.len() < k { vec![] } else {
+                        read.windows(k).map(|kmer| {
+                            let mut rc = kmer.to_vec();
+                            crate::util::reverse_complement_in_place(&mut rc);
+                            let f = sbwt.search(kmer).map(|I| I.start);
+                            if both { f.or_else(|| sbwt.search(&rc).map(|I| I.start)) } else { f }
+                        }).collect()
+                    };
+                    assert_eq!(*ranks, expected, "{}, k = {}, both = {}, read {}", name, k, both, String::from_utf8_lossy(read));
+                }
+            }
+        }
+        let mut redundant = seqs.clone();
+        redundant.push(rc_of(&seqs[1]));
+        for k in [5, 21, 31, 32, 63, 70] {
+            for p in [0, 4, 8] {
+                let set_p = |mut sbwt: SbwtIndex<crate::SubsetMatrix>| { sbwt.set_lookup_table(crate::PrefixLookupTable::new(&sbwt, p)); sbwt };
+                let full = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run().0);
+                check(&full, &queries, &format!("reverse complements, p = {}", p));
+                let one = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run().0);
+                check(&one, &queries, &format!("one orientation, p = {}", p));
+                for n_reads in [1, 2, 15, 16, 17, 33] {
+                    check(&one, &queries[2..2 + n_reads], &format!("one orientation, p = {}, {} reads", p, n_reads));
+                }
+                let red = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).one_orientation(true).run().0);
+                check(&red, &queries, &format!("some in both orientations, p = {}", p));
+            }
+            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+                .subset_seq::<crate::SubsetInterleavedMatrix>().run().0;
+            check(&interleaved, &queries, "interleaved matrix");
+            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+                .subset_seq::<crate::SubsetCorrectionSets>().run().0;
+            check(&correction_sets, &queries, "correction sets");
         }
     }
 

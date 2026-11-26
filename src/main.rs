@@ -549,56 +549,16 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
     log::info!("{} bytes written", n_bytes);
 }
 
-// Like non_streaming_search, but for a batch of queries: the k-mers of all the queries are searched
-// from scratch with SbwtIndex::search_refill, NON_STREAMING_IN_FLIGHT searches in flight. Returns
-// the colex ranks of the k-mers of each query.
-#[allow(non_snake_case)]
-fn non_streaming_search_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<usize>>> {
-    const NON_STREAMING_IN_FLIGHT: usize = 32;
-    let k = sbwt.k();
-    let kmers: Vec<&[u8]> = queries.iter().flat_map(|query| query.windows(k)).collect();
-    let mut colex_ranks: Vec<Option<usize>> = sbwt.search_refill::<NON_STREAMING_IN_FLIGHT>(&kmers).into_iter().map(|r| r.map(|I| {
-        assert!(I.len() == 1);
-        I.start
-    })).collect();
-    if both_orientations {
-        // The reverse complements of the k-mers not found, searched the same way
-        let missing: Vec<usize> = (0..kmers.len()).filter(|&i| colex_ranks[i].is_none()).collect();
-        let rcs: Vec<u8> = missing.iter().flat_map(|&i| {
-            let mut rc = kmers[i].to_vec();
-            sbwt::reverse_complement_in_place(&mut rc);
-            rc
-        }).collect();
-        let rc_kmers: Vec<&[u8]> = rcs.chunks_exact(k).collect();
-        for (&i, r) in missing.iter().zip(sbwt.search_refill::<NON_STREAMING_IN_FLIGHT>(&rc_kmers)) {
-            colex_ranks[i] = r.map(|I| I.start);
-        }
-    }
-    let mut colex_ranks = colex_ranks.into_iter();
-    // Split the colex ranks by query
-    queries.iter().map(|query| colex_ranks.by_ref().take((query.len() + 1).saturating_sub(k)).collect()).collect()
-}
-
 // lookup_query with a batched search (KmerLookupIndex::streaming_search with the suffix group marks,
-// or non_streaming_search_batched without them): the reads are read and searched in batches of
+// or SbwtIndex::lookup_kmers without them): the reads are read and searched in batches of
 // LOOKUP_BATCH_READS, with the same output.
-// If both_orientations, a k-mer is looked up in both orientations: with the marks by
-// KmerLookupIndex, without them by searching the reverse complements of the k-mers not found.
+// If both_orientations, a k-mer is looked up in both orientations.
 fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool, both_orientations: bool) {
     const LOOKUP_BATCH_READS: usize = 10_000;
     log::info!("k = {}, precalc length = {}, # kmers = {}, # sbwt sets = {}", sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
     match sufgroups {
         Some(_) => log::info!("Searching with the suffix group marks, in batches of {} reads", LOOKUP_BATCH_READS),
-        None => {
-            log::info!("Searching each k-mer from scratch, in batches of {} reads", LOOKUP_BATCH_READS);
-            // The cases that SbwtIndex::search_refill searches one k-mer at a time
-            let l = sbwt.get_lookup_table().prefix_length;
-            if sbwt.k() > 64 {
-                log::info!("k = {} > 64 -> the k-mers are searched one at a time, without batching", sbwt.k());
-            } else if l == 0 || l > sbwt.k() {
-                log::info!("Lookup table prefix length {} is not in 1..=k (k = {}) -> the k-mers are searched one at a time, without batching", l, sbwt.k());
-            }
-        }
+        None => log::info!("Searching each k-mer from scratch, in batches of {} reads", LOOKUP_BATCH_READS),
     }
 
     let index = sufgroups.map(|sufgroups| {
@@ -628,7 +588,7 @@ fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&
         let queries: Vec<&[u8]> = batch.iter().map(|seq| seq.as_slice()).collect();
         let results = match &index {
             Some(index) => index.streaming_search(&queries),
-            None => non_streaming_search_batched(sbwt, &queries, both_orientations),
+            None => sbwt.lookup_kmers(&queries, both_orientations),
         };
         for colex_ranks in results {
             n_query_kmers += colex_ranks.len();
