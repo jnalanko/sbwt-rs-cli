@@ -52,6 +52,11 @@ const COUNT_MASK: [u64; 8] = [0, 0, 0x3F, 0x7F, 0xFF, 0xFF, 0x1FF, 0x1FF];
 // Bits of each word that hold data: the low half of words[1] is header.
 const DATA_MASK: [u64; 8] = [0, 0xFFFF_FFFF_0000_0000, !0, !0, !0, !0, !0, !0];
 
+// Words read at a time when a bit matrix is loaded as the interleaved matrix (13.6 MB): 13 words
+// are 832 bits, two blocks, so a chunk of a multiple of 13 words holds whole blocks. Also the
+// size of the reads that skip the rank and select supports of the bit matrix in the file.
+const LOAD_CHUNK_WORDS: usize = 13 << 17;
+
 // A word with the lowest n bits set, for n <= 64.
 fn low_bits(n: usize) -> u64 {
     if n == 64 {
@@ -169,11 +174,10 @@ impl InterleavedRank {
 
     /// Like [InterleavedRank::new], with the `n_words` words of the `len` bits read from `input`
     /// (little-endian) a chunk at a time, so that the plain bits are never in memory all at once:
-    /// the peak is the blocks plus one chunk of 13 * 1024 words (106 kB). Requires
-    /// `n_words == len.div_ceil(64)`.
+    /// the peak is the blocks plus one chunk of [LOAD_CHUNK_WORDS] words (13.6 MB), large enough
+    /// that the input is read in few, large reads. Requires `n_words == len.div_ceil(64)`.
     pub(crate) fn from_words_in_chunks<R: std::io::Read>(input: &mut R, len: usize, n_words: usize) -> std::io::Result<Self> {
-        // 13 words are 832 bits, two blocks: a chunk of a multiple of 13 words holds whole blocks.
-        const CHUNK_WORDS: usize = 13 * 1024;
+        const CHUNK_WORDS: usize = LOAD_CHUNK_WORDS;
         if n_words != len.div_ceil(64) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "interleaved rank: wrong number of words for the bits"));
         }
@@ -449,8 +453,13 @@ impl SubsetInterleavedMatrix {
     /// interleaved matrix: each row's bits are read a chunk at a time into the blocks, and the rank
     /// and select supports in the file are read past without being kept. The peak memory is the
     /// interleaved matrix plus one chunk. Builds no select support (see [SubsetSeq::build_select]).
+    ///
+    /// The supports are read past in reads of up to [LOAD_CHUNK_WORDS] words into one buffer, so
+    /// that the input is read in large pieces also there (the input only needs [std::io::Read],
+    /// no seeking).
     pub(crate) fn load_from_subset_matrix<R: std::io::Read>(input: &mut R) -> std::io::Result<Self> {
         let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("loading a bit matrix as an interleaved matrix: {}", message));
+        let mut skip_buf = Vec::<u8>::new(); // Allocated at the first support to skip
         let n_rows = input.read_u64::<LittleEndian>()? as usize;
         let mut rows = Vec::<InterleavedRank>::with_capacity(n_rows);
         for _ in 0..n_rows {
@@ -465,10 +474,17 @@ impl SubsetInterleavedMatrix {
                 return Err(invalid("the number of ones does not match the bits"));
             }
             for _ in 0..3 {
-                let n_elements = input.read_u64::<LittleEndian>()?;
-                let skipped = std::io::copy(&mut std::io::Read::take(&mut *input, 8 * n_elements), &mut std::io::sink())?;
-                if skipped != 8 * n_elements {
-                    return Err(invalid("the file ends in a rank or select support"));
+                let mut left = 8 * input.read_u64::<LittleEndian>()? as usize;
+                if left > 0 && skip_buf.is_empty() {
+                    skip_buf = vec![0_u8; 8 * LOAD_CHUNK_WORDS];
+                }
+                while left > 0 {
+                    let n = std::cmp::min(left, skip_buf.len());
+                    input.read_exact(&mut skip_buf[..n]).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::UnexpectedEof => invalid("the file ends in a rank or select support"),
+                        _ => e,
+                    })?;
+                    left -= n;
                 }
             }
             rows.push(row);
@@ -618,12 +634,12 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     // InterleavedRank::from_words_in_chunks gives the vector InterleavedRank::new gives, for
-    // lengths around the boundaries of words, blocks and chunks (a chunk is 13 * 1024 words), and
-    // rejects a wrong number of words.
+    // lengths around the boundaries of words, blocks and chunks (a chunk is LOAD_CHUNK_WORDS
+    // words), and rejects a wrong number of words.
     #[test]
     fn from_words_in_chunks_matches_new() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(11);
-        let chunk_bits: usize = 13 * 1024 * 64;
+        let chunk_bits: usize = LOAD_CHUNK_WORDS * 64;
         for len in [0, 1, 63, 64, 65, 415, 416, 417, 831, 832, 833, chunk_bits - 1, chunk_bits, chunk_bits + 1, 2 * chunk_bits + 500] {
             let words: Vec<u64> = (0..len.div_ceil(64)).map(|_| rng.gen::<u64>()).collect();
             let mut bytes = vec![];
