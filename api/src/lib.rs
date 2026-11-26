@@ -215,6 +215,9 @@ pub use interleaved_rank::SubsetInterleavedMatrix;
 
 mod reorient;
 
+mod one_orientation;
+pub use one_orientation::{select_one_orientation, OrientationSelectionStats};
+
 mod set_operations;
 pub use set_operations::{MergeInterleaving, ThreeWayInterleaving, result_k_minus_1_marks, merge, merge_without_cleanup, merge_with_removed_positions, intersect, intersect_with_removed_positions, difference, difference_with_removed_positions, filter, filter_with_removed_positions};
 
