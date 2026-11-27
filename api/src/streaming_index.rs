@@ -57,7 +57,7 @@ pub struct MatchingStatisticsIndex<'a, E: ExtendRight, C: ContractLeft> {
     pub extend_right: &'a E,
     pub support: &'a C,
     /// Whether a query is searched in both orientations, as in [crate::KmerLookupIndex]: set for a
-    /// one-orientation index ([SbwtIndex::is_one_orientation]), or with
+    /// one-orientation index ([SbwtIndex::rev_comp_property] Disjoint), or with
     /// [MatchingStatisticsIndex::both_orientations]. Then the match lengths are those of the index
     /// with the reverse complements of its k-mers added, and the intervals are of either
     /// orientation (see [MatchingStatisticsIndex::matching_statistics_oriented]). The bounded
@@ -77,9 +77,9 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsIndex<'a, SbwtIndex<SS>, LcsArray> {
 
     /// Create a new streaming index using an SBWT index for right extensions
     /// and an LCS array for left contractions.
-    /// [MatchingStatisticsIndex::canonical] is taken from [SbwtIndex::is_one_orientation].
+    /// [MatchingStatisticsIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint).
     pub fn new(sbwt: &'a SbwtIndex<SS>, lcs: &'a LcsArray) -> Self {
-        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, canonical: sbwt.is_one_orientation(), n: sbwt.n_sets(), k: sbwt.k()}
+        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, canonical: sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint, n: sbwt.n_sets(), k: sbwt.k()}
     }
 
     pub fn k(&self) -> usize {
@@ -897,7 +897,8 @@ mod tests {
         for k in [3, 5, 11, 31, 32, 33] {
             let (full, full_lcs) = BitPackedKmerSortingMem::new_from_slices(&slices, k).add_rev_comp(true).build_lcs(true).run();
             let full_lcs = full_lcs.unwrap();
-            let (one, one_lcs) = BitPackedKmerSortingMem::new_from_slices(&slices, k).one_orientation(true).build_lcs(true).run();
+            let one_seqs = crate::sbwt::one_orientation_pieces(&seqs, k); // One orientation of the k-mers of seqs
+            let (one, one_lcs) = BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true).build_lcs(true).run();
             let one_lcs = one_lcs.unwrap();
             let full_index = MatchingStatisticsIndex::new(&full, &full_lcs);
             let index = MatchingStatisticsIndex::new(&one, &one_lcs);

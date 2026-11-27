@@ -1054,8 +1054,21 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
         assert!(index1.k() == index2.k());
     }
     let k = index1.k();
-    // The result is a one-orientation index if either input is (a filter has only index1)
-    let one_orientation = index1.is_one_orientation() || matches!(&second, SecondInput::Index(index2) if index2.is_one_orientation());
+    // The RevCompProperty of the result, a subset of index1 (and of index2 for an intersection): Disjoint
+    // if a superset is Disjoint; Closed for the intersection or difference of two Closed indexes (with x,
+    // both have rc(x)); otherwise, as for a filter of a Closed index, Unknown.
+    let rev_comp = {
+        use crate::RevCompProperty::*;
+        let p1 = index1.rev_comp_property();
+        let p2 = match &second { SecondInput::Index(index2) => Some(index2.rev_comp_property()), _ => None };
+        if p1 == Disjoint || (!difference && p2 == Some(Disjoint)) {
+            Disjoint
+        } else if p1 == Closed && p2 == Some(Closed) {
+            Closed
+        } else {
+            Unknown
+        }
+    };
     let merged_length = interleaving.s1.len();
     let (log_prefix, result_name, verb) = second.log_names(difference);
 
@@ -1149,7 +1162,7 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
 
     log::info!("{} Building subset rank structure", log_prefix);
     let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
-    result.set_one_orientation(one_orientation);
+    result.set_rev_comp_property(rev_comp);
     Ok((result, positions))
 }
 

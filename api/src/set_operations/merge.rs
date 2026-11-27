@@ -229,8 +229,17 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
 
     assert!(index1.k() == index2.k());
     let k = index1.k();
-    // The result is a one-orientation index if either input is
-    let one_orientation = index1.is_one_orientation() || index2.is_one_orientation();
+    // The RevCompProperty of the union: Closed if both inputs are. If either is Disjoint, the result is
+    // marked Disjoint, as the one-orientation mark was before, so that its k-mers are searched in both
+    // orientations, although the union may have both orientations of a k-mer (OPEN: to be decided).
+    let rev_comp = {
+        use crate::RevCompProperty::*;
+        match (index1.rev_comp_property(), index2.rev_comp_property()) {
+            (Disjoint, _) | (_, Disjoint) => Disjoint,
+            (Closed, Closed) => Closed,
+            _ => Unknown,
+        }
+    };
     let merged_length = interleaving.s1.len();
     let n_kmers = merged_length - interleaving.is_dummy.count_ones();
     log::info!("Merging into {} distinct k-mers", n_kmers);
@@ -282,7 +291,7 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
         }
         log::info!("Building the subset rank structure");
         let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
-        result.set_one_orientation(one_orientation);
+        result.set_rev_comp_property(rev_comp);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge/strip]");
         (result, Some(removed))
@@ -290,7 +299,7 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
         drop(interleaving);
         log::info!("Building the subset rank structure");
         let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
-        result.set_one_orientation(one_orientation);
+        result.set_rev_comp_property(rev_comp);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge]");
         // Nothing was removed, either because stripping was not requested or because there was nothing to strip

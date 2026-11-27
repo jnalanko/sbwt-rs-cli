@@ -2,17 +2,39 @@
 
 use std::io::Write;
 
-use crate::{LcsArray, PrefixLookupTable, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, compact_int_vector::CompactIntVector, dbg::Dbg};
+use crate::{LcsArray, PrefixLookupTable, RevCompProperty, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, compact_int_vector::CompactIntVector, dbg::Dbg};
 
-/// The suffix of the type identifier in the file of an index with exactly one k-mer of every pair
-/// of a k-mer and its reverse complement ([SbwtIndex::is_one_orientation]).
-pub const ONE_ORIENTATION_SUFFIX: &[u8] = b"/one-orientation";
+/// The suffix of the type identifier in the file of a [RevCompProperty::Closed] index.
+pub const REV_COMP_CLOSED_SUFFIX: &[u8] = b"/rc-closed";
 
-// The type identifier without the one-orientation suffix, and whether it had the suffix.
-fn split_one_orientation(type_id: &[u8]) -> (&[u8], bool) {
-    match type_id.strip_suffix(ONE_ORIENTATION_SUFFIX) {
-        Some(base) => (base, true),
-        None => (type_id, false),
+/// The suffix of the type identifier in the file of a [RevCompProperty::Disjoint] index. A
+/// [RevCompProperty::Unknown] index has no suffix, as every file written before the property
+/// existed.
+pub const REV_COMP_DISJOINT_SUFFIX: &[u8] = b"/rc-disjoint";
+
+// The suffix of the files written by the integration before RevCompProperty, read as Disjoint
+// (written only by the one-orientation build) and never written.
+const LEGACY_ONE_ORIENTATION_SUFFIX: &[u8] = b"/one-orientation";
+
+// The suffix of the type identifier for a property.
+fn rev_comp_suffix(property: RevCompProperty) -> &'static [u8] {
+    match property {
+        RevCompProperty::Unknown => b"",
+        RevCompProperty::Closed => REV_COMP_CLOSED_SUFFIX,
+        RevCompProperty::Disjoint => REV_COMP_DISJOINT_SUFFIX,
+    }
+}
+
+// The type identifier without the suffix of the property, and the property.
+fn split_rev_comp(type_id: &[u8]) -> (&[u8], RevCompProperty) {
+    if let Some(base) = type_id.strip_suffix(REV_COMP_CLOSED_SUFFIX) {
+        (base, RevCompProperty::Closed)
+    } else if let Some(base) = type_id.strip_suffix(REV_COMP_DISJOINT_SUFFIX) {
+        (base, RevCompProperty::Disjoint)
+    } else if let Some(base) = type_id.strip_suffix(LEGACY_ONE_ORIENTATION_SUFFIX) {
+        (base, RevCompProperty::Disjoint)
+    } else {
+        (type_id, RevCompProperty::Unknown)
     }
 }
 
@@ -135,17 +157,16 @@ impl SbwtIndexVariant {
     /// Serializes an index that is wrapped in an enum describing the used subset rank structure type.
     /// The format includes a type identifier so the correct variant can later be loaded with [SbwtIndexVariant::load].
     ///
-    /// For an index with one orientation ([SbwtIndex::is_one_orientation]), the type identifier gets
-    /// the suffix [ONE_ORIENTATION_SUFFIX], which [SbwtIndexVariant::load] removes again.
+    /// The type identifier gets the suffix of the [RevCompProperty] of the index
+    /// ([REV_COMP_CLOSED_SUFFIX], [REV_COMP_DISJOINT_SUFFIX], none for Unknown), which
+    /// [SbwtIndexVariant::load] removes again.
     pub fn serialize(&self, out: &mut impl std::io::Write) -> std::io::Result<usize> {
         let mut type_id = match self {
             SbwtIndexVariant::SubsetMatrix(_) => b"SubsetMatrix".to_vec(),
             SbwtIndexVariant::SubsetCorrectionSets(_) => b"SubsetCorrectionSets".to_vec(),
             SbwtIndexVariant::SubsetInterleavedMatrix(_) => b"SubsetInterleavedMatrix".to_vec(),
         };
-        if self.is_one_orientation() {
-            type_id.extend_from_slice(ONE_ORIENTATION_SUFFIX);
-        }
+        type_id.extend_from_slice(rev_comp_suffix(self.rev_comp_property()));
         out.write_all(&(type_id.len() as u64).to_le_bytes())?;
         out.write_all(&type_id)?;
         forward!(self, serialize(out))
@@ -154,14 +175,14 @@ impl SbwtIndexVariant {
     /// Loads an index that was stored with [SbwtIndexVariant::serialize]. This includes a type identifier
     /// to load the correct subset rank variant.
     ///
-    /// An index saved with one orientation ([SbwtIndex::is_one_orientation]) is loaded with that mark.
+    /// The index gets the [RevCompProperty] saved with it (Unknown for a file without one).
     pub fn load(input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
         let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input).unwrap();
         let mut type_id = vec![0_u8; type_id_len as usize];
         input.read_exact(&mut type_id)?;
-        let (type_id, one_orientation) = split_one_orientation(&type_id);
+        let (type_id, property) = split_rev_comp(&type_id);
         let mut index = Self::load_type(type_id, input)?;
-        index.set_one_orientation(one_orientation);
+        index.set_rev_comp_property(property);
         Ok(index)
     }
 
@@ -175,21 +196,27 @@ impl SbwtIndexVariant {
         let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input)?;
         let mut type_id = vec![0_u8; type_id_len as usize];
         input.read_exact(&mut type_id)?;
-        let (type_id, one_orientation) = split_one_orientation(&type_id);
+        let (type_id, property) = split_rev_comp(&type_id);
         let mut index = if type_id == b"SubsetMatrix" {
             SbwtIndexVariant::SubsetInterleavedMatrix(SbwtIndex::<SubsetInterleavedMatrix>::load_with(input, SubsetInterleavedMatrix::load_from_subset_matrix)?)
         } else {
             Self::load_type(type_id, input)?
         };
-        index.set_one_orientation(one_orientation);
+        index.set_rev_comp_property(property);
         Ok(index)
     }
 
-    /// [SbwtIndex::is_one_orientation] of the wrapped index.
-    pub fn is_one_orientation(&self) -> bool { forward!(self, is_one_orientation()) }
+    /// [SbwtIndex::rev_comp_property] of the wrapped index.
+    pub fn rev_comp_property(&self) -> RevCompProperty { forward!(self, rev_comp_property()) }
 
-    /// [SbwtIndex::set_one_orientation] on the wrapped index.
-    pub fn set_one_orientation(&mut self, one_orientation: bool) { forward!(self, set_one_orientation(one_orientation)) }
+    /// [SbwtIndex::set_rev_comp_property] on the wrapped index.
+    pub fn set_rev_comp_property(&mut self, property: RevCompProperty) { forward!(self, set_rev_comp_property(property)) }
+
+    /// [SbwtIndex::find_rev_comp_property] of the wrapped index.
+    pub fn find_rev_comp_property(&self, n_threads: usize) -> RevCompProperty { forward!(self, find_rev_comp_property(n_threads)) }
+
+    /// [SbwtIndex::count_reverse_complements] of the wrapped index.
+    pub fn count_reverse_complements(&self, n_threads: usize) -> crate::RevCompCounts { forward!(self, count_reverse_complements(n_threads)) }
 
     // The index of type `type_id` (the start of the file, read by the caller) from `input`.
     fn load_type(type_id: &[u8], input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
@@ -205,7 +232,7 @@ impl SbwtIndexVariant {
     }
 
     pub fn get_streaming_index<'a>(&'a self, lcs: &'a LcsArray) -> MatchingStatisticsIndex<'a, Self, LcsArray> {
-        MatchingStatisticsIndex{support: lcs, extend_right: self, canonical: self.is_one_orientation(), n: self.n_sets(), k: self.k()}
+        MatchingStatisticsIndex{support: lcs, extend_right: self, canonical: self.rev_comp_property() == RevCompProperty::Disjoint, n: self.n_sets(), k: self.k()}
     }
 
     // &mut self because needs to build select support if it does not exist.
@@ -240,10 +267,11 @@ impl crate::streaming_index::ExtendRight for SbwtIndexVariant {
 mod tests {
     use super::*;
 
-    // The one-orientation mark is saved in the type identifier and restored by load and
-    // load_optimized; an index without the mark is saved exactly as before.
+    // The RevCompProperty is saved in the type identifier and restored by load and load_optimized;
+    // an Unknown index is saved exactly as before; the suffix of the earlier one-orientation files
+    // is read as Disjoint.
     #[test]
-    fn one_orientation_mark_saved_and_loaded() {
+    fn rev_comp_property_saved_and_loaded() {
         let seqs: Vec<Vec<u8>> = (0..4_u64).map(|i| crate::util::gen_random_dna_string(200 + 31 * i as usize, 5 + i)).collect();
         let k = 21;
         let matrix = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run().0;
@@ -253,16 +281,17 @@ mod tests {
             SbwtIndexVariant::SubsetInterleavedMatrix(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).subset_seq::<SubsetInterleavedMatrix>().run().0),
         ];
         for mut variant in variants {
-            assert!(!variant.is_one_orientation());
-            for one_orientation in [false, true] {
-                variant.set_one_orientation(one_orientation);
+            assert_eq!(variant.rev_comp_property(), RevCompProperty::Unknown);
+            for property in [RevCompProperty::Unknown, RevCompProperty::Closed, RevCompProperty::Disjoint] {
+                variant.set_rev_comp_property(property);
                 let mut file = vec![];
                 variant.serialize(&mut file).unwrap();
-                // The type identifier: the type name, with the suffix only when marked
+                // The type identifier: the type name, with the suffix of the property
                 let type_id_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
                 let type_id = &file[8..8 + type_id_len];
-                assert_eq!(type_id.ends_with(ONE_ORIENTATION_SUFFIX), one_orientation);
-                if !one_orientation {
+                assert_eq!(type_id.ends_with(REV_COMP_CLOSED_SUFFIX), property == RevCompProperty::Closed);
+                assert_eq!(type_id.ends_with(REV_COMP_DISJOINT_SUFFIX), property == RevCompProperty::Disjoint);
+                if property == RevCompProperty::Unknown {
                     // The same bytes as before the mark existed: the type name, then the index
                     let mut expected = vec![];
                     expected.extend_from_slice(&(type_id_len as u64).to_le_bytes());
@@ -272,9 +301,20 @@ mod tests {
                     assert!([&b"SubsetMatrix"[..], b"SubsetCorrectionSets", b"SubsetInterleavedMatrix"].contains(&type_id));
                 }
                 let loaded = SbwtIndexVariant::load(&mut file.as_slice()).unwrap();
-                assert_eq!(loaded.is_one_orientation(), one_orientation);
+                assert_eq!(loaded.rev_comp_property(), property);
                 let optimized = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
-                assert_eq!(optimized.is_one_orientation(), one_orientation);
+                assert_eq!(optimized.rev_comp_property(), property);
+                if property == RevCompProperty::Disjoint {
+                    // The same index with the earlier suffix
+                    let base_len = type_id_len - REV_COMP_DISJOINT_SUFFIX.len();
+                    let mut legacy = vec![];
+                    legacy.extend_from_slice(&((base_len + LEGACY_ONE_ORIENTATION_SUFFIX.len()) as u64).to_le_bytes());
+                    legacy.extend_from_slice(&type_id[..base_len]);
+                    legacy.extend_from_slice(LEGACY_ONE_ORIENTATION_SUFFIX);
+                    legacy.extend_from_slice(&file[8 + type_id_len..]);
+                    assert_eq!(SbwtIndexVariant::load(&mut legacy.as_slice()).unwrap().rev_comp_property(), RevCompProperty::Disjoint);
+                    assert_eq!(SbwtIndexVariant::load_optimized(&mut legacy.as_slice()).unwrap().rev_comp_property(), RevCompProperty::Disjoint);
+                }
                 match (&variant, &loaded) {
                     (SbwtIndexVariant::SubsetMatrix(a), SbwtIndexVariant::SubsetMatrix(b)) => assert_eq!(a, b),
                     (SbwtIndexVariant::SubsetCorrectionSets(a), SbwtIndexVariant::SubsetCorrectionSets(b)) => assert_eq!(a, b),
@@ -283,9 +323,9 @@ mod tests {
                 }
             }
         }
-        // The mark is part of equality
+        // The property is part of equality
         let mut marked = matrix.clone();
-        marked.set_one_orientation(true);
+        marked.set_rev_comp_property(RevCompProperty::Disjoint);
         assert_ne!(marked, matrix);
     }
 
@@ -305,8 +345,11 @@ mod tests {
                 let (matrix, _) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).build_select_support(select).run();
                 let file = serialized(&SbwtIndexVariant::SubsetMatrix(matrix.clone()));
                 let expected = {
+                    let rev_comp = matrix.rev_comp_property(); // Not part of the parts
                     let (ss, n_kmers, k, c, lut) = matrix.into_parts();
-                    SbwtIndex::from_parts(SubsetInterleavedMatrix::new_from_bit_vectors(ss.into_bitvectors()), n_kmers, k, c, lut)
+                    let mut expected = SbwtIndex::from_parts(SubsetInterleavedMatrix::new_from_bit_vectors(ss.into_bitvectors()), n_kmers, k, c, lut);
+                    expected.set_rev_comp_property(rev_comp);
+                    expected
                 };
                 match SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap() {
                     SbwtIndexVariant::SubsetInterleavedMatrix(loaded) => {

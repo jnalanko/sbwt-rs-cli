@@ -126,26 +126,42 @@ mod tests {
         
     }
 
-    /// The result of a set operation is a one-orientation index if either input is.
+    /// The RevCompProperty of the result of a set operation: Closed when both inputs are Closed (of a
+    /// filter: never); Disjoint for an intersection with a Disjoint input, a difference or filter of a
+    /// Disjoint index1, and a union with a Disjoint input; otherwise Unknown.
     #[test]
-    fn one_orientation_mark_of_results() {
+    fn rev_comp_property_of_results() {
+        use crate::RevCompProperty::*;
         let k = 21;
         let seq1 = crate::util::gen_random_dna_string(300, 41);
         let mut seq2 = seq1[100..].to_vec();
         seq2.extend(crate::util::gen_random_dna_string(200, 42));
-        let build = |seq: &[u8], one_orientation: bool| {
-            BitPackedKmerSortingMem::new_from_slices(&[seq], k).one_orientation(one_orientation).build_select_support(true).run().0
+        let build = |seq: &[u8], p: crate::RevCompProperty| {
+            let input = [seq];
+            let b = BitPackedKmerSortingMem::new_from_slices(&input, k).build_select_support(true);
+            let index = match p {
+                Unknown => b.run().0,
+                Closed => b.add_rev_comp(true).run().0,
+                Disjoint => b.one_orientation(true).run().0,
+            };
+            assert_eq!(index.rev_comp_property(), p);
+            index
         };
-        for (o1, o2) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (a, b) = (build(&seq1, o1), build(&seq2, o2));
-            let expected = o1 || o2;
-            let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
-            assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).is_one_orientation(), expected);
-            assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).is_one_orientation(), expected);
-            assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().is_one_orientation(), expected);
-            assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().is_one_orientation(), expected);
-            let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
-            assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().is_one_orientation(), o1);
+        let all = [Unknown, Closed, Disjoint];
+        for p1 in all {
+            for p2 in all {
+                let (a, b) = (build(&seq1, p1), build(&seq2, p2));
+                let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
+                let union = if p1 == Disjoint || p2 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
+                let intersection = if p1 == Disjoint || p2 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
+                let diff = if p1 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
+                assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), union, "{:?} {:?}", p1, p2);
+                assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), union);
+                assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), intersection, "{:?} {:?}", p1, p2);
+                assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), diff, "{:?} {:?}", p1, p2);
+                let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
+                assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().rev_comp_property(), if p1 == Disjoint { Disjoint } else { Unknown });
+            }
         }
     }
 

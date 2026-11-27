@@ -16,7 +16,7 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
     pub sbwt: &'a SbwtIndex<SS>,
     pub sufgroups: &'a Sufgroups,
     /// Whether a k-mer of a read is looked up in both orientations: set for a one-orientation index
-    /// ([SbwtIndex::is_one_orientation]), or with [KmerLookupIndex::both_orientations].
+    /// ([SbwtIndex::rev_comp_property] Disjoint), or with [KmerLookupIndex::both_orientations].
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize,
@@ -25,11 +25,11 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
 impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
 
     /// Create a new k-mer lookup index from an SBWT index and its suffix group marks.
-    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::is_one_orientation] (one-orientation
+    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint, one-orientation
     /// indexes are not supported yet).
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
-        let canonical = sbwt.is_one_orientation();
+        let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
         KmerLookupIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
     }
 
@@ -1742,8 +1742,9 @@ mod tests {
         redundant.push(rc_of(&seqs[0]));
         redundant.push(rc_of(&seqs[3][50..200]));
         for k in [5, 21, 31, 32] {
+            let one_seqs = crate::sbwt::one_orientation_pieces(&seqs, k); // One orientation of the k-mers of seqs
             for p in [0, 4, 8].into_iter().filter(|&p| p <= k) { // The method needs p <= k
-                let (mut one, _, one_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run_with_sufgroups();
+                let (mut one, _, one_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true).run_with_sufgroups();
                 one.set_lookup_table(crate::PrefixLookupTable::new(&one, p));
                 let name = format!("one orientation, p = {}", p);
                 check(KmerLookupIndex::new(&one, &one_sufgroups), &queries, &name);
@@ -1757,14 +1758,16 @@ mod tests {
                 let (mut full, _, full_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
                 full.set_lookup_table(crate::PrefixLookupTable::new(&full, p));
                 check(KmerLookupIndex::new(&full, &full_sufgroups).both_orientations(), &queries, &format!("reverse complements, p = {}", p));
-                let (mut red, _, red_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).one_orientation(true).run_with_sufgroups();
+                // A one-orientation build refuses this input, so it is built plain and searched in
+                // both orientations
+                let (mut red, _, red_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).run_with_sufgroups();
                 red.set_lookup_table(crate::PrefixLookupTable::new(&red, p));
-                check(KmerLookupIndex::new(&red, &red_sufgroups), &queries, &format!("some in both orientations, p = {}", p));
+                check(KmerLookupIndex::new(&red, &red_sufgroups).both_orientations(), &queries, &format!("some in both orientations, p = {}", p));
             }
-            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetInterleavedMatrix>().run_with_sufgroups();
             check(KmerLookupIndex::new(&interleaved.0, &interleaved.2), &queries, "interleaved matrix");
-            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetCorrectionSets>().run_with_sufgroups();
             check(KmerLookupIndex::new(&correction_sets.0, &correction_sets.2), &queries, "correction sets");
         }
@@ -1826,22 +1829,23 @@ mod tests {
         let mut redundant = seqs.clone();
         redundant.push(rc_of(&seqs[1]));
         for k in [5, 21, 31, 32, 63, 70] {
+            let one_seqs = crate::sbwt::one_orientation_pieces(&seqs, k); // One orientation of the k-mers of seqs
             for p in [0, 4, 8] {
                 let set_p = |mut sbwt: SbwtIndex<crate::SubsetMatrix>| { sbwt.set_lookup_table(crate::PrefixLookupTable::new(&sbwt, p)); sbwt };
                 let full = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run().0);
                 check(&full, &queries, &format!("reverse complements, p = {}", p));
-                let one = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run().0);
+                let one = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true).run().0);
                 check(&one, &queries, &format!("one orientation, p = {}", p));
                 for n_reads in [1, 2, 15, 16, 17, 33] {
                     check(&one, &queries[2..2 + n_reads], &format!("one orientation, p = {}, {} reads", p, n_reads));
                 }
-                let red = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).one_orientation(true).run().0);
+                let red = set_p(crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).run().0); // A one-orientation build refuses this input
                 check(&red, &queries, &format!("some in both orientations, p = {}", p));
             }
-            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+            let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetInterleavedMatrix>().run().0;
             check(&interleaved, &queries, "interleaved matrix");
-            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true)
+            let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetCorrectionSets>().run().0;
             check(&correction_sets, &queries, "correction sets");
         }
