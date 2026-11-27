@@ -653,6 +653,213 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         crate::kmer_lookup_index::lookup_kmers_queued::<SS, &[u8], 32, 16>(self, queries, both_orientations)
     }
 
+    /// Calls `f` once on every k-mer of the index (not the dummy k-mers), in no particular order,
+    /// without select support: walks the edges stored in the SBWT, where every node but the root
+    /// has exactly one incoming edge, and knows each node's k-mer from the last k characters of the
+    /// walk. The walk from the root reaches every node that has a dummy node among its ancestors.
+    /// The other nodes form components that the root does not reach, each with a cycle (e.g. a
+    /// circular sequence, whose k-mers all have a predecessor and get no dummy path): such a
+    /// component is walked from any of its nodes, first without knowing the k-mers, and a node is
+    /// visited once the walk has gone k steps, so that its k-mer is known. Every k-mer is visited
+    /// exactly once; 1 bit per node marks the visited nodes. Memory also grows with the length of
+    /// the longest walk (one byte per step, and the pending branches).
+    pub fn visit_all_kmers<F: FnMut(&[u8])>(&self, mut f: F) {
+        let n = self.n_sets();
+        let k = self.k;
+        let mut visited = bitvec::bitvec![0; n];
+        let mut path = Vec::<u8>::new(); // The characters of the walk to the current node
+        let mut stack = Vec::<(usize, usize, u8)>::new(); // (node, depth, character of the edge to it)
+        let mut set = Vec::<u8>::new();
+        // Walks from `start` (depth 0). A node at depth >= k has its k-mer at the end of the path and
+        // is visited. A node at depth < k is a dummy node if `from_root` (and then marked visited,
+        // but not given to f); otherwise its k-mer is not known yet and it stays unvisited.
+        let mut walk = |start: usize, from_root: bool, visited: &mut bitvec::vec::BitVec, f: &mut F| {
+            path.clear();
+            stack.push((start, 0, 0));
+            while let Some((v, depth, c)) = stack.pop() {
+                if visited[v] {
+                    continue;
+                }
+                if depth > 0 {
+                    path.truncate(depth - 1);
+                    path.push(c);
+                }
+                if depth >= k {
+                    visited.set(v, true);
+                    f(&path[depth - k..depth]);
+                } else if from_root {
+                    visited.set(v, true);
+                }
+                set.clear();
+                self.sbwt.append_set_to_buf(v, &mut set);
+                for &c in set.iter() {
+                    let w = self.lf_step(v, c as usize);
+                    if !visited[w] {
+                        stack.push((w, depth + 1, DNA_ALPHABET[c as usize]));
+                    }
+                }
+            }
+        };
+        walk(0, true, &mut visited, &mut f);
+        // The components that the root does not reach. A walk from a node that hangs off the cycle
+        // of its component visits only nodes below it; the walk from a node on the cycle goes
+        // around it, so that every node of the component is reached at depth >= k at some point.
+        for v in 0..n {
+            if !visited[v] {
+                walk(v, false, &mut visited, &mut f);
+            }
+        }
+        debug_assert!(visited.all());
+    }
+
+    /// Checks that the index has exactly one orientation of every k-mer: no k-mer of the index has
+    /// its reverse complement in the index too, except a k-mer that is its own reverse complement
+    /// (possible for even k). Returns an error with the number of such k-mers and the first one
+    /// found. Needs only rank support. See [SbwtIndex::count_reverse_complements].
+    pub fn check_one_orientation(&self, n_threads: usize) -> Result<(), String> where SS: Sync {
+        let (_, n_violations, first) = self.count_reverse_complements(n_threads);
+        match first {
+            None => Ok(()),
+            Some(kmer) => Err(format!("{} k-mers of the index have their reverse complement in the index too, e.g. {}",
+                n_violations, String::from_utf8_lossy(&kmer))),
+        }
+    }
+
+    /// Returns the number of k-mers of the index, the number of them whose reverse complement is
+    /// in the index too (a k-mer that is its own reverse complement not counted), and one of the
+    /// latter, with `n_threads` threads and rank support only.
+    ///
+    /// The k-mers are visited by walking the edges stored in the SBWT, as [SbwtIndex::visit_all_kmers]
+    /// does, but in parallel: every node but the root has exactly one stored incoming edge, so the
+    /// nodes that the root reaches form a tree, and every subtree can be walked on its own once
+    /// the last k characters of the path to it are known. A walk hands half of its pending
+    /// branches to other threads when it has many. The nodes that the root does not reach
+    /// (components with a cycle) are walked afterwards on one thread. A walk without a branch
+    /// spells a string whose windows are consecutive k-mers of the index; the reverse complements
+    /// of those strings are collected per thread and looked up with [SbwtIndex::lookup_kmers], so
+    /// that a reverse complement that is not in the index costs about one search per k - l + 1
+    /// k-mers, l being the length at which the search fails. Memory: 1 bit per node, and per
+    /// thread the pending branches, the current path and about a megabyte of strings.
+    pub fn count_reverse_complements(&self, n_threads: usize) -> (usize, usize, Option<Vec<u8>>) where SS: Sync {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let n = self.n_sets();
+        let n_threads = n_threads.max(1);
+        let visited: Vec<AtomicU64> = (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        let workers: Vec<std::sync::Mutex<CheckWorker>> = (0..n_threads).map(|_| std::sync::Mutex::new(CheckWorker::default())).collect();
+        let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+        let start = std::time::Instant::now();
+        thread_pool.install(|| {
+            rayon::scope(|s| {
+                s.spawn(|s| self.check_walk_task(vec![(0, vec![])], s, &visited, &workers));
+            });
+        });
+        let parallel_s = start.elapsed().as_secs_f64();
+        // The components that the root does not reach, on one thread as in visit_all_kmers
+        let mut w = workers[0].lock().unwrap();
+        let checked_before = w.n_checked;
+        let is_visited = |v: usize| visited[v / 64].load(Ordering::Relaxed) >> (v % 64) & 1 == 1;
+        let set_visited = |v: usize| { visited[v / 64].fetch_or(1 << (v % 64), Ordering::Relaxed); };
+        for word in 0..visited.len() {
+            let mut unvisited = !visited[word].load(Ordering::Relaxed);
+            while unvisited != 0 {
+                let v = word * 64 + unvisited.trailing_zeros() as usize;
+                unvisited &= unvisited - 1;
+                if v >= n || is_visited(v) {
+                    continue;
+                }
+                // A walk from v without knowing its k-mer: a node gets its k-mer, and is visited,
+                // once the walk has gone k steps.
+                w.path.clear();
+                w.stack.clear();
+                w.stack.push((v, 0, 0));
+                let mut first_node = true;
+                while let Some((x, plen, c)) = w.stack.pop() {
+                    if is_visited(x) {
+                        continue;
+                    }
+                    w.close_segment_unless_extended(plen, self);
+                    w.path.truncate(plen);
+                    if !first_node {
+                        w.path.push(c);
+                    }
+                    first_node = false;
+                    if w.path.len() >= self.k {
+                        set_visited(x);
+                        w.extend_segment(self.k);
+                    }
+                    w.push_children(x, self);
+                }
+                w.close_segment(self);
+            }
+        }
+        w.flush(self);
+        let cycle_kmers = w.n_checked - checked_before;
+        drop(w);
+        let (mut n_checked, mut n_violations, mut first, mut search_s) = (0, 0, None, 0.0);
+        for w in workers {
+            let mut w = w.into_inner().unwrap();
+            w.flush(self);
+            n_checked += w.n_checked;
+            n_violations += w.n_violations;
+            search_s += w.search_s;
+            if first.is_none() {
+                first = w.first;
+            }
+        }
+        log::info!("Checked {} k-mers in {:.1} s ({:.1} s in parallel, the searches {:.1} thread seconds; {} k-mers in components the root does not reach): {} with their reverse complement in the index",
+            n_checked, start.elapsed().as_secs_f64(), parallel_s, search_s, cycle_kmers, n_violations);
+        debug_assert!((0..n).all(is_visited));
+        debug_assert_eq!(n_checked, self.n_kmers());
+        (n_checked, n_violations, first)
+    }
+
+    // count_reverse_complements: walks the subtrees of `items` (a node and the last min(depth, k)
+    // characters of the path to it, its own edge character last) on the current thread's worker,
+    // and spawns tasks with half of the pending branches.
+    fn check_walk_task<'s>(&'s self, items: Vec<(usize, Vec<u8>)>, s: &rayon::Scope<'s>, visited: &'s [std::sync::atomic::AtomicU64],
+                           workers: &'s [std::sync::Mutex<CheckWorker>]) where SS: Sync {
+        // Half of the pending branches are handed to other threads when there are SPLIT_AT of
+        // them, or at least two after SPLIT_EVERY nodes without a split (a long walk with few
+        // branches).
+        const SPLIT_AT: usize = 64;
+        const SPLIT_EVERY: usize = 1 << 12;
+        let k = self.k;
+        let mut since_split = 0_usize;
+        let mut w = workers[rayon::current_thread_index().unwrap_or(0)].lock().unwrap();
+        for (v, ctx) in items {
+            w.path.clear();
+            w.stack.clear();
+            w.path.extend_from_slice(&ctx);
+            w.visit_from_root(v, k, visited);
+            w.push_children(v, self);
+            while let Some((x, plen, c)) = w.stack.pop() {
+                w.close_segment_unless_extended(plen, self);
+                w.path.truncate(plen);
+                w.path.push(c);
+                w.visit_from_root(x, k, visited);
+                w.push_children(x, self);
+                since_split += 1;
+                if w.stack.len() >= SPLIT_AT || (w.stack.len() >= 2 && since_split >= SPLIT_EVERY) {
+                    since_split = 0;
+                    // The oldest branches (nearest the root, so probably the largest subtrees),
+                    // each with the characters of the path to it. Their parents are on the current
+                    // path, so the path holds their characters.
+                    let wr = &mut *w;
+                    let half = wr.stack.len() / 2;
+                    let handed: Vec<(usize, Vec<u8>)> = wr.stack.drain(..half).map(|(y, plen, c)| {
+                        let mut ctx = wr.path[plen.saturating_sub(k - 1)..plen].to_vec();
+                        ctx.push(c);
+                        (y, ctx)
+                    }).collect();
+                    #[cfg(test)]
+                    CHECK_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s.spawn(move |s| self.check_walk_task(handed, s, visited, workers));
+                }
+            }
+            w.close_segment(self);
+        }
+    }
+
     /// Internal function: construct from parts.
     #[allow(non_snake_case)]
     pub fn from_parts(subset_rank: SS, n_kmers: usize, k: usize, C: Vec<usize>, prefix_lookup_table: PrefixLookupTable) -> Self {
@@ -1095,6 +1302,128 @@ impl<SS: SubsetSeq> ColumnLabels<SS> for CompactIntVector<3> where SbwtIndex<SS>
     fn label(&self, i: usize) -> usize { self.get(i) }
 }
 
+// The number of times count_reverse_complements handed branches to other threads (for a test).
+#[cfg(test)]
+static CHECK_SPLITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// The state of one thread of SbwtIndex::count_reverse_complements: its walk (the path to the
+// current node, the pending branches as (node, length of the path to its parent, edge character)),
+// the current branch-free segment of the path whose windows are k-mers of the index, and the
+// reverse complements of the finished segments, looked up when they reach FLUSH_CHARS.
+#[derive(Default)]
+struct CheckWorker {
+    path: Vec<u8>,
+    stack: Vec<(usize, usize, u8)>,
+    set: Vec<u8>,
+    segment: Option<(usize, usize)>, // [start, end) in path
+    concat: Vec<u8>,
+    ends: Vec<usize>,
+    n_checked: usize,
+    n_violations: usize,
+    first: Option<Vec<u8>>,
+    search_s: f64,
+}
+
+impl CheckWorker {
+    const FLUSH_CHARS: usize = 1 << 20;
+
+    // A node of the tree that the root reaches, with the path to it in self.path.
+    fn visit_from_root(&mut self, v: usize, k: usize, visited: &[std::sync::atomic::AtomicU64]) {
+        visited[v / 64].fetch_or(1_u64 << (v % 64), std::sync::atomic::Ordering::Relaxed);
+        if self.path.len() >= k {
+            self.extend_segment(k);
+        }
+    }
+
+    // The k-mer at the end of the path is one of the index: extends the current segment by it,
+    // or starts a segment with it.
+    fn extend_segment(&mut self, k: usize) {
+        let end = self.path.len();
+        self.segment = match self.segment {
+            Some((start, e)) if e + 1 == end => Some((start, end)),
+            None => Some((end - k, end)),
+            Some(_) => unreachable!("a segment not closed before the path changed"),
+        };
+    }
+
+    // Before the path is cut to `plen` characters: the current segment ends unless the next node
+    // continues it.
+    fn close_segment_unless_extended<SS: SubsetSeq>(&mut self, plen: usize, sbwt: &SbwtIndex<SS>) {
+        if matches!(self.segment, Some((_, e)) if e != plen) {
+            self.close_segment(sbwt);
+        }
+    }
+
+    fn close_segment<SS: SubsetSeq>(&mut self, sbwt: &SbwtIndex<SS>) {
+        if let Some((start, end)) = self.segment.take() {
+            self.n_checked += end - start - sbwt.k() + 1;
+            let from = self.concat.len();
+            self.concat.extend_from_slice(&self.path[start..end]);
+            crate::util::reverse_complement_in_place(&mut self.concat[from..]);
+            self.ends.push(self.concat.len());
+            if self.concat.len() >= Self::FLUSH_CHARS {
+                self.flush(sbwt);
+            }
+        }
+    }
+
+    fn push_children<SS: SubsetSeq>(&mut self, v: usize, sbwt: &SbwtIndex<SS>) {
+        self.set.clear();
+        sbwt.sbwt.append_set_to_buf(v, &mut self.set);
+        for &c in self.set.iter() {
+            let w = sbwt.lf_step(v, c as usize);
+            sbwt.prefetch_lf_step(w, 0); // Its set is read when it is visited
+            self.stack.push((w, self.path.len(), DNA_ALPHABET[c as usize]));
+        }
+    }
+
+    // Looks up the collected reverse complements: every window found is a k-mer of the index whose
+    // reverse complement is in the index too, unless it is its own reverse complement.
+    fn flush<SS: SubsetSeq>(&mut self, sbwt: &SbwtIndex<SS>) {
+        if self.ends.is_empty() {
+            return;
+        }
+        let k = sbwt.k();
+        let mut queries = Vec::<&[u8]>::with_capacity(self.ends.len());
+        let mut begin = 0;
+        for &end in &self.ends {
+            queries.push(&self.concat[begin..end]);
+            begin = end;
+        }
+        let t = std::time::Instant::now();
+        let results = sbwt.lookup_kmers(&queries, false);
+        self.search_s += t.elapsed().as_secs_f64();
+        for (q, r) in queries.iter().zip(results.iter()) {
+            for (j, found) in r.iter().enumerate() {
+                if found.is_some() {
+                    let window = &q[j..j + k];
+                    let palindrome = (0..k).all(|i| window[i] == complement(window[k - 1 - i]));
+                    if !palindrome {
+                        self.n_violations += 1;
+                        if self.first.is_none() {
+                            let mut kmer = window.to_vec();
+                            crate::util::reverse_complement_in_place(&mut kmer);
+                            self.first = Some(kmer);
+                        }
+                    }
+                }
+            }
+        }
+        self.concat.clear();
+        self.ends.clear();
+    }
+}
+
+fn complement(c: u8) -> u8 {
+    match c {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        c => c,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1436,6 +1765,125 @@ mod tests {
                 _ => panic!("Should be impossible")
             };
             assert_eq!(c, correct_out_labels[i]);
+        }
+    }
+
+    // The distinct k-mers of `seqs` (windows of A, C, G, T only), with their reverse complements if
+    // `rc`.
+    fn input_kmers(seqs: &[Vec<u8>], k: usize, rc: bool) -> std::collections::BTreeSet<Vec<u8>> {
+        let mut set = std::collections::BTreeSet::new();
+        for seq in seqs {
+            for w in seq.windows(k).filter(|w| w.iter().all(|c| b"ACGT".contains(c))) {
+                set.insert(w.to_vec());
+                if rc {
+                    let mut r = w.to_vec();
+                    crate::util::reverse_complement_in_place(&mut r);
+                    set.insert(r);
+                }
+            }
+        }
+        set
+    }
+
+    // Linear and circular sequences (the end overlapping the start by k - 1, so that the root does
+    // not reach their k-mers), short cycles (a homopolymer, a dinucleotide repeat), several
+    // sequences, an N; and many related sequences (mutated copies of a few, some reverse
+    // complemented pieces), whose walks branch often enough to be split between threads.
+    fn visit_test_inputs(k: usize, seed: u64) -> Vec<(&'static str, Vec<Vec<u8>>)> {
+        let circular = |mut s: Vec<u8>| { let head = s[..k - 1].to_vec(); s.extend(head); s };
+        let random = |len: usize, seed: u64| crate::util::gen_random_dna_string(len, seed);
+        let many = {
+            use rand::{Rng, SeedableRng};
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let bases: Vec<Vec<u8>> = (0..5).map(|i| random(300, seed + 10 + i)).collect();
+            let mut seqs = vec![];
+            for i in 0..400 {
+                let mut s = bases[i % bases.len()].clone();
+                for _ in 0..3 {
+                    let p = rng.gen_range(0, s.len());
+                    s[p] = b"ACGT"[rng.gen_range(0, 4)];
+                }
+                let a = rng.gen_range(0, s.len() - k);
+                let b = rng.gen_range(a + k, s.len() + 1);
+                let mut piece = s[a..b].to_vec();
+                if i % 50 == 7 {
+                    crate::util::reverse_complement_in_place(&mut piece);
+                }
+                seqs.push(piece);
+            }
+            seqs.push(circular(random(500, seed + 5)));
+            seqs
+        };
+        vec![
+            ("linear", vec![random(80, seed)]),
+            ("circular", vec![circular(random(80, seed))]),
+            ("circular and linear", vec![circular(random(70, seed + 1)), random(90, seed + 2), circular(random(40, seed + 3))]),
+            ("homopolymer cycle", vec![vec![b'A'; k + 5]]),
+            ("dinucleotide cycle", vec![b"AC".repeat(k + 3)]),
+            ("with N", vec![{ let mut s = random(80, seed + 4); s[40] = b'N'; s }]),
+            ("many related", many),
+        ]
+    }
+
+    #[test]
+    fn visit_all_kmers_visits_every_kmer_once() {
+        use crate::SubsetInterleavedMatrix;
+        for k in [3, 4, 5, 7, 21, 31, 33] {
+            for rc in [false, true] {
+                for (name, seqs) in visit_test_inputs(k, 100 + k as u64) {
+                    let (sbwt, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).run();
+                    let mut visited = vec![];
+                    sbwt.visit_all_kmers(|kmer| visited.push(kmer.to_vec()));
+                    assert_eq!(visited.len(), sbwt.n_kmers(), "{}, k = {}, rc = {}", name, k, rc);
+                    let visited_set: std::collections::BTreeSet<Vec<u8>> = visited.into_iter().collect();
+                    assert_eq!(visited_set.len(), sbwt.n_kmers(), "a k-mer visited twice: {}, k = {}, rc = {}", name, k, rc);
+                    assert_eq!(visited_set, input_kmers(&seqs, k, rc), "{}, k = {}, rc = {}", name, k, rc);
+                    // The same on another subset sequence type
+                    let interleaved = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).subset_seq::<SubsetInterleavedMatrix>().run().0;
+                    let mut n = 0;
+                    interleaved.visit_all_kmers(|_| n += 1);
+                    assert_eq!(n, interleaved.n_kmers());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_reverse_complements_matches_brute_force() {
+        use crate::SubsetInterleavedMatrix;
+        for k in [3, 4, 5, 7, 21, 31, 33] {
+            for rc in [false, true] {
+                for (name, seqs) in visit_test_inputs(k, 200 + k as u64) {
+                    let (sbwt, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).run();
+                    let kmers = input_kmers(&seqs, k, rc);
+                    // Brute force: the k-mers whose reverse complement is a different k-mer of the set
+                    let expected = kmers.iter().filter(|x| {
+                        let mut r = x.to_vec();
+                        crate::util::reverse_complement_in_place(&mut r);
+                        &&r != x && kmers.contains(&r)
+                    }).count();
+                    for n_threads in [1, 3, 8] {
+                        let (n_checked, n_violations, first) = sbwt.count_reverse_complements(n_threads);
+                        assert_eq!(n_checked, sbwt.n_kmers(), "{}, k = {}, rc = {}, {} threads", name, k, rc, n_threads);
+                        assert_eq!(n_violations, expected, "{}, k = {}, rc = {}, {} threads", name, k, rc, n_threads);
+                        assert_eq!(first.is_some(), expected > 0);
+                        assert_eq!(sbwt.check_one_orientation(n_threads).is_ok(), expected == 0);
+                        if let Some(x) = first {
+                            let mut r = x.clone();
+                            crate::util::reverse_complement_in_place(&mut r);
+                            assert!(kmers.contains(&x) && kmers.contains(&r) && x != r);
+                        }
+                    }
+                    if name == "many related" && k == 31 {
+                        let before = CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed);
+                        sbwt.count_reverse_complements(8);
+                        assert!(CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed) > before, "the walk was never split, rc = {}", rc);
+                    }
+                    let interleaved = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).subset_seq::<SubsetInterleavedMatrix>().run().0;
+                    let (n_checked, n_violations, _) = interleaved.count_reverse_complements(4);
+                    assert_eq!((n_checked, n_violations), (interleaved.n_kmers(), expected), "interleaved: {}, k = {}, rc = {}", name, k, rc);
+                }
+            }
         }
     }
 }
