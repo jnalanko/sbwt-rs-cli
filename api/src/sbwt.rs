@@ -21,6 +21,7 @@ use crate::subsetseq::*;
 use crate::util;
 use crate::util::ACGT_TO_0123;
 use crate::util::DNA_ALPHABET;
+use crate::kmer_lookup_index::{KmerLookupIndex, Sufgroups};
 
 pub const CARGO_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -716,9 +717,10 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// possible for even k, counts for both; Closed if both hold, e.g. without k-mers), and
     /// [RevCompProperty::Unknown] otherwise. Stops as soon as the answer is Unknown. Does not change
     /// the property recorded in the index ([SbwtIndex::set_rev_comp_property]). Needs only rank
-    /// support; the method is that of [SbwtIndex::count_reverse_complements].
-    pub fn find_rev_comp_property(&self, n_threads: usize) -> RevCompProperty where SS: Sync {
-        let (counts, stopped) = self.check_reverse_complements(n_threads, CheckStop::WhenUnknown);
+    /// support; the method is that of [SbwtIndex::count_reverse_complements], also with the
+    /// suffix group marks `sufgroups`, if given.
+    pub fn find_rev_comp_property(&self, n_threads: usize, sufgroups: Option<&Sufgroups>) -> RevCompProperty where SS: Sync {
+        let (counts, stopped) = self.check_reverse_complements(n_threads, CheckStop::WhenUnknown, sufgroups);
         if stopped { RevCompProperty::Unknown } else { counts.property() }
     }
 
@@ -727,7 +729,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [RevCompProperty::Disjoint]. Stops at the first k-mer found whose reverse complement is
     /// there, and returns an error naming it. Needs only rank support.
     pub fn check_one_orientation(&self, n_threads: usize) -> Result<(), String> where SS: Sync {
-        let (counts, _) = self.check_reverse_complements(n_threads, CheckStop::AtFirstPresent);
+        let (counts, _) = self.check_reverse_complements(n_threads, CheckStop::AtFirstPresent, None);
         match counts.first_present {
             None => Ok(()),
             Some(kmer) => Err(format!("the index has both the k-mer {} and its reverse complement", String::from_utf8_lossy(&kmer))),
@@ -751,14 +753,24 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// costs about one search per k - l + 1 k-mers, l being the length at which the search fails.
     /// A reverse complement that is there is searched in full. Memory: 1 bit per node, and per
     /// thread the pending branches, the current path and about a megabyte of strings.
-    pub fn count_reverse_complements(&self, n_threads: usize) -> RevCompCounts where SS: Sync {
-        self.check_reverse_complements(n_threads, CheckStop::Never).0
+    ///
+    /// With the suffix group marks of the index (`sufgroups`), the strings are looked up with
+    /// [KmerLookupIndex::streaming_search](crate::KmerLookupIndex::streaming_search) instead,
+    /// which finds the next window of a string after a window found with one extension and one
+    /// contraction: faster when most reverse complements are in the index (e.g. a
+    /// [RevCompProperty::Closed] index), where a search without the marks is a full search per
+    /// window. Panics if `sufgroups` does not have one mark per node.
+    pub fn count_reverse_complements(&self, n_threads: usize, sufgroups: Option<&Sufgroups>) -> RevCompCounts where SS: Sync {
+        self.check_reverse_complements(n_threads, CheckStop::Never, sufgroups).0
     }
 
     // The counts, and whether the walk stopped early.
-    fn check_reverse_complements(&self, n_threads: usize, stop: CheckStop) -> (RevCompCounts, bool) where SS: Sync {
+    fn check_reverse_complements(&self, n_threads: usize, stop: CheckStop, sufgroups: Option<&Sufgroups>) -> (RevCompCounts, bool) where SS: Sync {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let n = self.n_sets();
+        if let Some(sufgroups) = sufgroups {
+            assert_eq!(sufgroups.len(), n, "the suffix group marks do not belong to the index");
+        }
         let n_threads = n_threads.max(1);
         let words = || (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect::<Vec<AtomicU64>>();
         let shared = CheckShared {
@@ -767,6 +779,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
             stop: AtomicBool::new(false),
             present_seen: AtomicBool::new(false),
             absent_seen: AtomicBool::new(false),
+            sufgroups,
         };
         let workers: Vec<std::sync::Mutex<CheckWorker>> = (0..n_threads).map(|_| std::sync::Mutex::new(CheckWorker::default())).collect();
         let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
@@ -1389,13 +1402,15 @@ enum CheckStop {
     WhenUnknown,    // such a k-mer and one whose reverse complement is not (neither Closed nor Disjoint)
 }
 
-// The state that the threads of the check share: the visited (claimed) nodes, and when to stop.
-struct CheckShared {
+// The state that the threads of the check share: the visited (claimed) nodes, when to stop, and
+// the suffix group marks for the lookups, if given.
+struct CheckShared<'a> {
     visited: Vec<std::sync::atomic::AtomicU64>,
     stop_at: CheckStop,
     stop: std::sync::atomic::AtomicBool,
     present_seen: std::sync::atomic::AtomicBool,
     absent_seen: std::sync::atomic::AtomicBool,
+    sufgroups: Option<&'a Sufgroups>,
 }
 
 // The number of times the check handed branches to other threads (for a test).
@@ -1503,7 +1518,11 @@ impl CheckWorker {
             begin = end;
         }
         let t = std::time::Instant::now();
-        let results = sbwt.lookup_kmers(&queries, false);
+        let results = match shared.sufgroups {
+            // Forward only, whatever the recorded property (KmerLookupIndex::new would take it)
+            Some(sufgroups) => KmerLookupIndex { sbwt, sufgroups, canonical: false, n: sbwt.n_sets(), k }.streaming_search(&queries),
+            None => sbwt.lookup_kmers(&queries, false),
+        };
         self.search_s += t.elapsed().as_secs_f64();
         let (mut present, mut absent) = (false, false);
         for (q, r) in queries.iter().zip(results.iter()) {
@@ -2043,9 +2062,14 @@ mod tests {
                     if rc {
                         assert_eq!(expected_property, RevCompProperty::Closed);
                     }
+                    let sufgroups = Sufgroups::from_sbwt(&sbwt, 2, false);
                     for n_threads in [1, 3, 8] {
                         let what = format!("{}, k = {}, rc = {}, {} threads", name, k, rc, n_threads);
-                        let counts = sbwt.count_reverse_complements(n_threads);
+                        let counts = sbwt.count_reverse_complements(n_threads, None);
+                        // The same counts with the suffix group marks (first_present may be another k-mer)
+                        let with_marks = sbwt.count_reverse_complements(n_threads, Some(&sufgroups));
+                        assert_eq!(with_marks, RevCompCounts { first_present: with_marks.first_present.clone(), ..counts.clone() }, "{} (with the marks)", what);
+                        assert_eq!(with_marks.first_present.is_some(), counts.first_present.is_some(), "{} (with the marks)", what);
                         assert_eq!(counts.n_kmers_checked, sbwt.n_kmers(), "{}", what);
                         assert_eq!(counts.n_rc_present, present.len(), "{}", what);
                         assert_eq!(counts.n_palindromes, palindromes, "{}", what);
@@ -2055,7 +2079,8 @@ mod tests {
                         } else {
                             assert!(present.is_empty(), "{}", what);
                         }
-                        assert_eq!(sbwt.find_rev_comp_property(n_threads), expected_property, "{}", what);
+                        assert_eq!(sbwt.find_rev_comp_property(n_threads, None), expected_property, "{}", what);
+                        assert_eq!(sbwt.find_rev_comp_property(n_threads, Some(&sufgroups)), expected_property, "{} (with the marks)", what);
                         match sbwt.check_one_orientation(n_threads) {
                             Ok(()) => assert!(present.is_empty(), "{}", what),
                             Err(_) => assert!(!present.is_empty(), "{}", what),
@@ -2063,11 +2088,11 @@ mod tests {
                     }
                     if name == "many related" && k == 31 {
                         let before = CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed);
-                        sbwt.count_reverse_complements(8);
+                        sbwt.count_reverse_complements(8, None);
                         assert!(CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed) > before, "the walk was never split, rc = {}", rc);
                     }
                     let interleaved = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).subset_seq::<SubsetInterleavedMatrix>().run().0;
-                    let counts = interleaved.count_reverse_complements(4);
+                    let counts = interleaved.count_reverse_complements(4, None);
                     assert_eq!((counts.n_kmers_checked, counts.n_rc_present, counts.n_palindromes), (interleaved.n_kmers(), present.len(), palindromes), "interleaved: {}, k = {}, rc = {}", name, k, rc);
                 }
             }

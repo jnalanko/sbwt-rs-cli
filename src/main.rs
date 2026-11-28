@@ -548,7 +548,17 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
     log::info!("Loading the SBWT from {}", indexfile.display());
     let index = load_index(indexfile, cpp_format);
 
-    // From the LCS array next to the index if there is one, otherwise from the SBWT
+    let sufgroups = compute_sufgroups(&index, indexfile, n_threads, low_ram);
+
+    log::info!("Writing to {}", outfile.display());
+    let n_bytes = sufgroups.serialize(&mut out).unwrap();
+
+    log::info!("{} bytes written", n_bytes);
+}
+
+// The suffix group marks of `index` (loaded from `indexfile`): from the LCS array next to the index
+// if there is one, otherwise from the SBWT.
+fn compute_sufgroups(index: &SbwtIndexVariant, indexfile: &std::path::Path, n_threads: usize, low_ram: bool) -> Sufgroups {
     let sufgroups = match load_lcs_if_exists(&default_lcs_path(indexfile), "computing the marks from the SBWT") {
         Some(lcs) => {
             log::info!("Computing the suffix group marks from the LCS array");
@@ -556,7 +566,7 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
         }
         None => {
             log::info!("Computing the suffix group marks from the SBWT");
-            match &index {
+            match index {
                 SbwtIndexVariant::SubsetMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
                 SbwtIndexVariant::SubsetCorrectionSets(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
                 SbwtIndexVariant::SubsetInterleavedMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
@@ -564,11 +574,7 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
         }
     };
     assert_eq!(sufgroups.len(), index.n_sets());
-
-    log::info!("Writing to {}", outfile.display());
-    let n_bytes = sufgroups.serialize(&mut out).unwrap();
-
-    log::info!("{} bytes written", n_bytes);
+    sufgroups
 }
 
 // lookup_query with a batched search (KmerLookupIndex::streaming_search with the suffix group marks,
@@ -1401,8 +1407,14 @@ fn check_set_operation_command(matches: &clap::ArgMatches) {
 }
 
 // check-rev-comp: the RevCompProperty of the k-mers of an index (see SbwtIndex::find_rev_comp_property
-// and SbwtIndex::count_reverse_complements), printed with the one recorded in the file; with
+// and SbwtIndex::check_one_orientation), printed with the one recorded in the file; with
 // --output, the index is written with the property found.
+//
+// The suffix group marks are used only when the index may be Closed: an index not recorded as
+// Disjoint is first checked with SbwtIndex::check_one_orientation, which on a Disjoint index is
+// the whole check and on an index with a k-mer and its reverse complement stops at the first one.
+// Only then are the marks loaded from <index>.sufgroups, or computed (as build-sufgroups does) and
+// saved there if that file does not exist, unless --no-sufgroups is given.
 fn check_rev_comp_command(matches: &clap::ArgMatches) {
     let indexfile = matches.get_one::<std::path::PathBuf>("index").unwrap();
     let outfile = matches.get_one::<std::path::PathBuf>("output");
@@ -1418,14 +1430,45 @@ fn check_rev_comp_command(matches: &clap::ArgMatches) {
     let recorded = index.rev_comp_property();
     log::info!("Checking the reverse complements of {} k-mers (recorded property: {:?})", index.n_kmers(), recorded);
     let start = std::time::Instant::now();
-    let property = if matches.get_flag("count") {
-        let counts = index.count_reverse_complements(n_threads);
-        println!("k-mers: {}, with their reverse complement in the index: {}, palindromes: {}", counts.n_kmers_checked, counts.n_rc_present, counts.n_palindromes);
-        counts.property()
-    } else {
-        index.find_rev_comp_property(n_threads)
+    // Whether the index has a k-mer with its reverse complement (then it may be Closed)
+    let has_pairs = recorded != RevCompProperty::Disjoint && match index.check_one_orientation(n_threads) {
+        Ok(()) => false,
+        Err(e) => {
+            log::info!("Not one-orientation ({}) after {:.1} s", e, start.elapsed().as_secs_f64());
+            true
+        }
     };
-    println!("property: {:?}, recorded: {:?}, k-mers: {}, seconds: {:.1}", property, recorded, index.n_kmers(), start.elapsed().as_secs_f64());
+    let mut sufgroups_s = 0.0;
+    let sufgroups = if has_pairs && !matches.get_flag("no-sufgroups") {
+        let t = std::time::Instant::now();
+        let path = indexfile.with_extension("sufgroups");
+        let loaded = path.exists();
+        let sufgroups = if loaded {
+            log::info!("Loading the suffix group marks from {}", path.display());
+            let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&path).unwrap())).unwrap();
+            assert_eq!(sufgroups.len(), index.n_sets(), "the suffix group marks in {} do not belong to the index", path.display());
+            sufgroups
+        } else {
+            let sufgroups = compute_sufgroups(&index, indexfile, n_threads, false);
+            log::info!("Saving the suffix group marks to {}", path.display());
+            let mut out = BufWriter::new(File::create(&path).unwrap());
+            let n_bytes = sufgroups.serialize(&mut out).unwrap();
+            out.flush().unwrap();
+            log::info!("{} bytes written", n_bytes);
+            sufgroups
+        };
+        sufgroups_s = t.elapsed().as_secs_f64();
+        println!("sufgroups: {} {} in {:.1} s", if loaded { "loaded from" } else { "computed and saved to" }, path.display(), sufgroups_s);
+        Some(sufgroups)
+    } else {
+        None
+    };
+    let property = if !has_pairs && recorded != RevCompProperty::Disjoint {
+        RevCompProperty::Disjoint // check_one_orientation passed
+    } else {
+        index.find_rev_comp_property(n_threads, sufgroups.as_ref())
+    };
+    println!("property: {:?}, recorded: {:?}, k-mers: {}, seconds: {:.1} (of which the suffix group marks {:.1})", property, recorded, index.n_kmers(), start.elapsed().as_secs_f64(), sufgroups_s);
     if recorded != RevCompProperty::Unknown && recorded != property {
         log::warn!("The index is recorded as {:?}, but its k-mers are {:?}", recorded, property);
     }
@@ -2296,9 +2339,9 @@ fn main() {
                 .long("output")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
-            .arg(clap::Arg::new("count")
-                .help("Count all k-mers whose reverse complement is in the index, instead of stopping as soon as the property is Unknown")
-                .long("count")
+            .arg(clap::Arg::new("no-sufgroups")
+                .help("Check without the suffix group marks. By default, an index that has a k-mer with its reverse complement is checked with the marks from <index>.sufgroups, which are computed and saved there if that file does not exist")
+                .long("no-sufgroups")
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("threads")

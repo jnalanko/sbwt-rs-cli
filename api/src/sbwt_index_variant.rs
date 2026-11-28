@@ -207,10 +207,13 @@ impl SbwtIndexVariant {
     pub fn set_rev_comp_property(&mut self, property: RevCompProperty) { forward!(self, set_rev_comp_property(property)) }
 
     /// [SbwtIndex::find_rev_comp_property] of the wrapped index.
-    pub fn find_rev_comp_property(&self, n_threads: usize) -> RevCompProperty { forward!(self, find_rev_comp_property(n_threads)) }
+    pub fn find_rev_comp_property(&self, n_threads: usize, sufgroups: Option<&crate::Sufgroups>) -> RevCompProperty { forward!(self, find_rev_comp_property(n_threads, sufgroups)) }
+
+    /// [SbwtIndex::check_one_orientation] of the wrapped index.
+    pub fn check_one_orientation(&self, n_threads: usize) -> Result<(), String> { forward!(self, check_one_orientation(n_threads)) }
 
     /// [SbwtIndex::count_reverse_complements] of the wrapped index.
-    pub fn count_reverse_complements(&self, n_threads: usize) -> crate::RevCompCounts { forward!(self, count_reverse_complements(n_threads)) }
+    pub fn count_reverse_complements(&self, n_threads: usize, sufgroups: Option<&crate::Sufgroups>) -> crate::RevCompCounts { forward!(self, count_reverse_complements(n_threads, sufgroups)) }
 
     // The index of type `type_id` (the start of the file, read by the caller) from `input`.
     fn load_type(type_id: &[u8], input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
