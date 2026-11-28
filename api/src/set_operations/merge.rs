@@ -229,13 +229,12 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
 
     assert!(index1.k() == index2.k());
     let k = index1.k();
-    // The RevCompProperty of the union: Closed if both inputs are. If either is Disjoint, the result is
-    // marked Disjoint, as the one-orientation mark was before, so that its k-mers are searched in both
-    // orientations, although the union may have both orientations of a k-mer (OPEN: to be decided).
+    // The RevCompProperty of the union: Closed if both inputs are, Unknown otherwise. Not Disjoint
+    // even if both inputs are, as one may have a k-mer and the other its reverse complement (the
+    // check, SbwtIndex::find_rev_comp_property, can tell).
     let rev_comp = {
         use crate::RevCompProperty::*;
         match (index1.rev_comp_property(), index2.rev_comp_property()) {
-            (Disjoint, _) | (_, Disjoint) => Disjoint,
             (Closed, Closed) => Closed,
             _ => Unknown,
         }

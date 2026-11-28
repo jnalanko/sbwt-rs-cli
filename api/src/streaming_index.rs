@@ -623,27 +623,27 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
             for r in 0..group.len() {
                 let (fw, rc) = (&forward[r], &reverse[r]);
                 let m = fw.len();
-                // The longest match starting at each position s of the reverse complement
+                // The length of the longest match starting at each position s of the reverse
+                // complement, and the end e of the match whose interval gives its interval
                 let starts_at = |e: usize| e + 1 - rc[e].0; // Start of the match ending at e
-                let mut from_start = Vec::<(usize, Range<usize>)>::with_capacity(m);
+                let mut from_start = Vec::<(usize, usize)>::with_capacity(m);
                 let mut last: Option<usize> = None; // The last e whose match starts at s or before
                 for s in 0..m {
                     while let Some(e) = last.map_or(Some(0), |e| Some(e + 1)).filter(|&e| e < m && starts_at(e) <= s) {
                         last = Some(e);
                     }
                     from_start.push(match last {
-                        Some(e) if e >= s => {
-                            let l = e + 1 - s;
-                            let interval = if l == rc[e].0 { rc[e].1.clone() } else { self.support.contract_left(rc[e].1.clone(), l) };
-                            (l, interval)
-                        }
-                        _ => (0, 0..self.n),
+                        Some(e) if e >= s => (e + 1 - s, e),
+                        _ => (0, 0),
                     });
                 }
                 for (i, (d, interval)) in fw.iter().enumerate() {
-                    let (l, rc_interval) = &from_start[m - 1 - i];
-                    if *l > *d {
-                        on_result(base + r, i, *l, rc_interval, true);
+                    let (l, e) = from_start[m - 1 - i];
+                    if l > *d {
+                        // Contracted only here: the contraction scans the LCS array over the
+                        // interval of the shorter match, which is large for a short one
+                        let rc_interval = if l == rc[e].0 { rc[e].1.clone() } else { self.support.contract_left(rc[e].1.clone(), l) };
+                        on_result(base + r, i, l, &rc_interval, true);
                     } else {
                         on_result(base + r, i, *d, interval, false);
                     }

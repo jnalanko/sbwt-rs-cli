@@ -12,10 +12,6 @@ pub const REV_COMP_CLOSED_SUFFIX: &[u8] = b"/rc-closed";
 /// existed.
 pub const REV_COMP_DISJOINT_SUFFIX: &[u8] = b"/rc-disjoint";
 
-// The suffix of the files written by the integration before RevCompProperty, read as Disjoint
-// (written only by the one-orientation build) and never written.
-const LEGACY_ONE_ORIENTATION_SUFFIX: &[u8] = b"/one-orientation";
-
 // The suffix of the type identifier for a property.
 fn rev_comp_suffix(property: RevCompProperty) -> &'static [u8] {
     match property {
@@ -30,8 +26,6 @@ fn split_rev_comp(type_id: &[u8]) -> (&[u8], RevCompProperty) {
     if let Some(base) = type_id.strip_suffix(REV_COMP_CLOSED_SUFFIX) {
         (base, RevCompProperty::Closed)
     } else if let Some(base) = type_id.strip_suffix(REV_COMP_DISJOINT_SUFFIX) {
-        (base, RevCompProperty::Disjoint)
-    } else if let Some(base) = type_id.strip_suffix(LEGACY_ONE_ORIENTATION_SUFFIX) {
         (base, RevCompProperty::Disjoint)
     } else {
         (type_id, RevCompProperty::Unknown)
@@ -304,17 +298,6 @@ mod tests {
                 assert_eq!(loaded.rev_comp_property(), property);
                 let optimized = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
                 assert_eq!(optimized.rev_comp_property(), property);
-                if property == RevCompProperty::Disjoint {
-                    // The same index with the earlier suffix
-                    let base_len = type_id_len - REV_COMP_DISJOINT_SUFFIX.len();
-                    let mut legacy = vec![];
-                    legacy.extend_from_slice(&((base_len + LEGACY_ONE_ORIENTATION_SUFFIX.len()) as u64).to_le_bytes());
-                    legacy.extend_from_slice(&type_id[..base_len]);
-                    legacy.extend_from_slice(LEGACY_ONE_ORIENTATION_SUFFIX);
-                    legacy.extend_from_slice(&file[8 + type_id_len..]);
-                    assert_eq!(SbwtIndexVariant::load(&mut legacy.as_slice()).unwrap().rev_comp_property(), RevCompProperty::Disjoint);
-                    assert_eq!(SbwtIndexVariant::load_optimized(&mut legacy.as_slice()).unwrap().rev_comp_property(), RevCompProperty::Disjoint);
-                }
                 match (&variant, &loaded) {
                     (SbwtIndexVariant::SubsetMatrix(a), SbwtIndexVariant::SubsetMatrix(b)) => assert_eq!(a, b),
                     (SbwtIndexVariant::SubsetCorrectionSets(a), SbwtIndexVariant::SubsetCorrectionSets(b)) => assert_eq!(a, b),

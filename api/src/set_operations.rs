@@ -128,7 +128,7 @@ mod tests {
 
     /// The RevCompProperty of the result of a set operation: Closed when both inputs are Closed (of a
     /// filter: never); Disjoint for an intersection with a Disjoint input, a difference or filter of a
-    /// Disjoint index1, and a union with a Disjoint input; otherwise Unknown.
+    /// Disjoint index1 (never for a union); otherwise Unknown.
     #[test]
     fn rev_comp_property_of_results() {
         use crate::RevCompProperty::*;
@@ -152,7 +152,7 @@ mod tests {
             for p2 in all {
                 let (a, b) = (build(&seq1, p1), build(&seq2, p2));
                 let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
-                let union = if p1 == Disjoint || p2 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
+                let union = if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
                 let intersection = if p1 == Disjoint || p2 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
                 let diff = if p1 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
                 assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), union, "{:?} {:?}", p1, p2);
