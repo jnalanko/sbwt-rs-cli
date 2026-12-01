@@ -845,27 +845,51 @@ fn usize_to_ascii(mut x: usize, bytes: &mut[u8; 32]) -> usize {
     byte_idx
 }
 
-fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, queryfile: &std::path::Path, outfile: Option<&std::path::Path>) {
+// The structure that the matching statistics are computed with: the LCS array
+// (MatchingStatisticsIndex) or the suffix group marks (MatchingStatisticsBvIndex).
+enum MsSupport {
+    Lcs(LcsArray),
+    Sufgroups(Sufgroups),
+}
+
+// The reads are read and searched in batches of MS_BATCH_READS (the batched search of
+// MatchingStatisticsIndex or MatchingStatisticsBvIndex), with the same output as one read at a time.
+fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, support: &MsSupport, queryfile: &std::path::Path, outfile: Option<&std::path::Path>) {
+    const MS_BATCH_READS: usize = 10_000;
     let mut query_reader = DynamicFastXReader::from_file(&queryfile).unwrap();
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
-
-    let streaming_index = MatchingStatisticsIndex::new(sbwt, lcs);
 
     let mut total_query_length = 0_usize;
     let mut out_buffer = Vec::<u8>::new();
     let mut number_ascii_buffer = [0u8; 32]; // Enough space for the ascii representation of a 64-bit integer
     let mut elapsed_without_io = std::time::Duration::from_nanos(0);
     let start_time = std::time::Instant::now();
-    while let Some(rec) = query_reader.read_next().unwrap(){
-        total_query_length += rec.seq.len();
+    let mut reads = Vec::<Vec<u8>>::with_capacity(MS_BATCH_READS);
+    loop {
+        reads.clear();
+        while reads.len() < MS_BATCH_READS {
+            match query_reader.read_next().unwrap() {
+                Some(rec) => reads.push(rec.seq.to_vec()),
+                None => break,
+            }
+        }
+        if reads.is_empty() {
+            break;
+        }
+        let queries: Vec<&[u8]> = reads.iter().map(|r| r.as_slice()).collect();
+        total_query_length += queries.iter().map(|q| q.len()).sum::<usize>();
         let ms_start_time = std::time::Instant::now();
 
-        let ms = streaming_index.matching_statistics(rec.seq);
+        let batch_ms = match support {
+            MsSupport::Lcs(lcs) => MatchingStatisticsIndex::new(sbwt, lcs).matching_statistics_batched(&queries),
+            MsSupport::Sufgroups(sufgroups) => MatchingStatisticsBvIndex::new(sbwt, sufgroups).matching_statistics_batched(&queries),
+        };
 
         let ms_end_time = std::time::Instant::now();
         elapsed_without_io += ms_end_time - ms_start_time;
 
+        for ms in batch_ms.iter() {
         out_buffer.clear();
         for (i, (len, colex_range)) in ms.iter().enumerate(){
             if i > 0 {
@@ -890,6 +914,7 @@ fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, quer
             Some(ref mut out) => out.write_all(out_buffer.as_slice()).unwrap(),
             None => stdout.write_all(out_buffer.as_slice()).unwrap(),
         }
+        }
     }
 
     let total_elapsed = std::time::Instant::now() - start_time;
@@ -911,39 +936,75 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
     let no_convert = matches.get_flag("no-convert");
     let index = load_index_for_queries(indexfile, cpp_format, no_convert);
 
-    // Load the lcs array either from the given path, or by modifying the
-    // file extension of the sbwt file.
-    let lcsfile = lcs_filename.map(|f| {
-        log::info!("Loading LCS array filename {}", f.display());
-        f.to_owned()
-    }).unwrap_or_else(|| {
-        let p = default_lcs_path(indexfile);
-        log::info!("Loading LCS array from default filename {} (use --lcs-file to change)", p.display());
-        p
-    });
-
-    let lcs = match std::fs::File::open(&lcsfile) {
-        Ok(f) => {
-            let mut lcs_reader = std::io::BufReader::new(f);
-            LcsArray::load(&mut lcs_reader).unwrap()
-        }
-        Err(_) => {
-            log::error!("No LCS array found at {}", lcsfile.display());
-            log::error!("LCS array required for matching statistics (--build-lcs in index construction)");
-            return
+    // The structure for the search:
+    // 1. --sufgroups-file given: the suffix group marks from that file (also if --lcs-file is given);
+    // 2. --lcs-file given: the LCS array from that file;
+    // 3. otherwise the LCS array next to the index (index.lcs) if it exists, else the suffix group
+    //    marks next to it (index.sufgroups), else the marks computed from the index and saved there.
+    // The suffix group marks do not support a one-orientation index yet (both orientations).
+    let n_threads = *matches.get_one::<usize>("threads").unwrap();
+    let sufgroups_filename = matches.get_one::<std::path::PathBuf>("sufgroups-file");
+    let load_lcs = |f: &std::path::Path| -> Option<LcsArray> {
+        match std::fs::File::open(f) {
+            Ok(file) => Some(LcsArray::load(&mut std::io::BufReader::new(file)).unwrap()),
+            Err(_) => None,
         }
     };
-
+    // Checked before the marks are loaded or computed; a non-zero exit status.
+    fn refuse_one_orientation() -> ! {
+        log::error!("Matching statistics with the suffix group marks do not support a one-orientation index yet: give the LCS array (--lcs-file, or build-lcs)");
+        std::process::exit(1);
+    }
+    let disjoint = index.rev_comp_property() == RevCompProperty::Disjoint;
+    let support = if let Some(f) = sufgroups_filename {
+        if disjoint { refuse_one_orientation(); }
+        if let Some(lcs_f) = lcs_filename {
+            log::warn!("Both --sufgroups-file and --lcs-file given -> the suffix group marks; the LCS array {} is not used", lcs_f.display());
+        }
+        MsSupport::Sufgroups(load_sufgroups_for_lookup(f, &index))
+    } else if let Some(f) = lcs_filename {
+        // Load the lcs array either from the given path, or by modifying the
+        // file extension of the sbwt file.
+        log::info!("Loading LCS array filename {}", f.display());
+        match load_lcs(f) {
+            Some(lcs) => MsSupport::Lcs(lcs),
+            None => {
+                log::error!("No LCS array found at {}", f.display());
+                return
+            }
+        }
+    } else {
+        let lcs_path = default_lcs_path(indexfile);
+        let sufgroups_path = indexfile.with_extension("sufgroups");
+        if let Some(lcs) = load_lcs(&lcs_path) {
+            log::info!("Loading LCS array from default filename {} (use --lcs-file to change, or --sufgroups-file for the suffix group marks)", lcs_path.display());
+            MsSupport::Lcs(lcs)
+        } else if disjoint {
+            refuse_one_orientation();
+        } else if sufgroups_path.exists() {
+            log::info!("No LCS array at {} -> the suffix group marks at {} (use --sufgroups-file to change)", lcs_path.display(), sufgroups_path.display());
+            MsSupport::Sufgroups(load_sufgroups_for_lookup(&sufgroups_path, &index))
+        } else {
+            log::info!("No LCS array at {} and no suffix group marks at {} -> computing the marks", lcs_path.display(), sufgroups_path.display());
+            let sufgroups = compute_sufgroups(&index, indexfile, n_threads, false);
+            log::info!("Saving the suffix group marks to {}", sufgroups_path.display());
+            let mut out = BufWriter::new(File::create(&sufgroups_path).unwrap());
+            let n_bytes = sufgroups.serialize(&mut out).unwrap();
+            out.flush().unwrap();
+            log::info!("{} bytes written", n_bytes);
+            MsSupport::Sufgroups(sufgroups)
+        }
+    };
     // We unwrap the enum here already to avoid having to unwrap it in a tight loop
     match index {
         SbwtIndexVariant::SubsetMatrix(sbwt) => {
-            matching_statistics(&sbwt, &lcs, queryfile, outfile.map(|v| v.as_path()))
+            matching_statistics(&sbwt, &support, queryfile, outfile.map(|v| v.as_path()))
         },
         SbwtIndexVariant::SubsetCorrectionSets(sbwt) => {
-            matching_statistics(&sbwt, &lcs, queryfile, outfile.map(|v| v.as_path()))
+            matching_statistics(&sbwt, &support, queryfile, outfile.map(|v| v.as_path()))
         }
         SbwtIndexVariant::SubsetInterleavedMatrix(sbwt) => {
-            matching_statistics(&sbwt, &lcs, queryfile, outfile.map(|v| v.as_path()))
+            matching_statistics(&sbwt, &support, queryfile, outfile.map(|v| v.as_path()))
         }
     };
 
@@ -2073,6 +2134,11 @@ fn main() {
                 .help("LCS file (default: if index is at index.sbwt, looks at index.lcs)")
                 .short('l')
                 .long("lcs-file")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+            )
+            .arg(clap::Arg::new("sufgroups-file")
+                .help("Compute the matching statistics with the (k-1)-suffix group marks from this file (from sbwt build-sufgroups) instead of the LCS array. Without --lcs-file and --sufgroups-file: the LCS array at index.lcs if it exists, else the marks at index.sufgroups, else the marks are computed from the index and saved there. Not for a one-orientation index yet.")
+                .long("sufgroups-file")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("query")

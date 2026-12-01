@@ -202,6 +202,8 @@ pub use streaming_index::{MatchingStatisticsIndex, LcsArray, MatchingStatisticsI
 pub use streaming_index::StreamingIndex;
 mod kmer_lookup_index;
 pub use kmer_lookup_index::{KmerLookupIndex, Sufgroups};
+mod matching_statistics_bv;
+pub use matching_statistics_bv::MatchingStatisticsBvIndex;
 
 mod subsetseq;
 pub use subsetseq::*;
