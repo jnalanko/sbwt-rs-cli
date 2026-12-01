@@ -729,6 +729,12 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// exactly once; 1 bit per node marks the visited nodes. Memory also grows with the length of
     /// the longest walk (one byte per step, and the pending branches).
     pub fn visit_all_kmers<F: FnMut(&[u8])>(&self, mut f: F) {
+        self.visit_all_kmers_with_sets(|_, kmer| f(kmer))
+    }
+
+    /// Like [SbwtIndex::visit_all_kmers], also giving the SBWT set (colex rank) of every k-mer:
+    /// `f(set, kmer)`.
+    pub fn visit_all_kmers_with_sets<F: FnMut(usize, &[u8])>(&self, mut f: F) {
         let n = self.n_sets();
         let k = self.k;
         let mut visited = bitvec::bitvec![0; n];
@@ -751,7 +757,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                 }
                 if depth >= k {
                     visited.set(v, true);
-                    f(&path[depth - k..depth]);
+                    f(v, &path[depth - k..depth]);
                 } else if from_root {
                     visited.set(v, true);
                 }
@@ -775,6 +781,96 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
             }
         }
         debug_assert!(visited.all());
+    }
+
+    /// The k-mers of the index (not the dummy k-mers) in parallel, each exactly once, in pieces: a
+    /// thread calls `f(state, sets, seq)` with its own `state` on a piece `seq` of a walk of the
+    /// SBWT without branches, whose windows of length k are k-mers of the index, window `j` that of
+    /// set `sets[j]`. Returns the states of the threads (`n_threads` of them, each from
+    /// `T::default()`), for what is left in them. The walk is that of
+    /// [SbwtIndex::find_rev_comp_property]: from the root, then from the nodes that the root does
+    /// not reach; 1 bit per node marks the visited nodes. Needs only rank support.
+    pub fn visit_kmer_pieces_par<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&self, n_threads: usize, f: F) -> Vec<T> where SS: Sync {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let n = self.n_sets();
+        let n_threads = n_threads.max(1);
+        let visited: Vec<AtomicU64> = (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        let workers: Vec<std::sync::Mutex<WalkWorker<T>>> = (0..n_threads).map(|_| std::sync::Mutex::new(WalkWorker::default())).collect();
+        let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+        let (visited, workers, f) = (&visited, &workers, &f);
+        thread_pool.install(|| rayon::scope(|s| {
+            s.spawn(move |s| self.walk_pieces_task(vec![(0, vec![])], true, s, visited, workers, f));
+        }));
+        // The components that the root does not reach, as in check_reverse_complements
+        const SCAN_WORDS: usize = 1 << 14;
+        loop {
+            let found = AtomicBool::new(false);
+            let found = &found;
+            thread_pool.install(|| rayon::scope(|s| {
+                for first_word in (0..visited.len()).step_by(SCAN_WORDS) {
+                    s.spawn(move |s| {
+                        for word in first_word..(first_word + SCAN_WORDS).min(visited.len()) {
+                            let mut unvisited = !visited[word].load(Ordering::Relaxed);
+                            while unvisited != 0 {
+                                let v = word * 64 + unvisited.trailing_zeros() as usize;
+                                unvisited &= unvisited - 1;
+                                if v < n && visited[word].load(Ordering::Relaxed) >> (v % 64) & 1 == 0 {
+                                    found.store(true, Ordering::Relaxed);
+                                    self.walk_pieces_task(vec![(v, vec![])], false, s, visited, workers, f);
+                                }
+                            }
+                        }
+                    });
+                }
+            }));
+            if !found.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        workers.iter().map(|w| std::mem::take(&mut w.lock().unwrap().state)).collect()
+    }
+
+    // The walk of visit_kmer_pieces_par, as check_walk_task: walks the subtrees of `items` on the
+    // current thread's worker, and spawns tasks with half of the pending branches.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_pieces_task<'s, T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&'s self, items: Vec<(usize, Vec<u8>)>, from_root: bool, s: &rayon::Scope<'s>,
+            visited: &'s [std::sync::atomic::AtomicU64], workers: &'s [std::sync::Mutex<WalkWorker<T>>], f: &'s F) where SS: Sync {
+        const SPLIT_AT: usize = 64;
+        const SPLIT_EVERY: usize = 1 << 12;
+        let k = self.k;
+        let mut since_split = 0_usize;
+        let mut w = workers[rayon::current_thread_index().unwrap_or(0)].lock().unwrap();
+        for (v, ctx) in items {
+            w.path.clear();
+            w.stack.clear();
+            w.path.extend_from_slice(&ctx);
+            if w.visit(v, from_root, k, visited) {
+                w.push_children(v, self);
+            }
+            while let Some((x, plen, c)) = w.stack.pop() {
+                if matches!(w.piece, Some((_, e)) if e != plen) {
+                    w.close_piece(f);
+                }
+                w.path.truncate(plen);
+                w.path.push(c);
+                if w.visit(x, from_root, k, visited) {
+                    w.push_children(x, self);
+                }
+                since_split += 1;
+                if w.stack.len() >= SPLIT_AT || (w.stack.len() >= 2 && since_split >= SPLIT_EVERY) {
+                    since_split = 0;
+                    let wr = &mut *w;
+                    let half = wr.stack.len() / 2;
+                    let handed: Vec<(usize, Vec<u8>)> = wr.stack.drain(..half).map(|(y, plen, c)| {
+                        let mut ctx = wr.path[plen.saturating_sub(k - 1)..plen].to_vec();
+                        ctx.push(c);
+                        (y, ctx)
+                    }).collect();
+                    s.spawn(move |s| self.walk_pieces_task(handed, from_root, s, visited, workers, f));
+                }
+            }
+            w.close_piece(f);
+        }
     }
 
     /// Finds the [RevCompProperty] of the k-mers of the index by checking, for every k-mer, whether
@@ -1640,6 +1736,62 @@ impl CheckWorker {
     }
 }
 
+// The state of one thread of SbwtIndex::visit_kmer_pieces_par: its walk (as CheckWorker), the
+// current piece [start, end) of the path and the sets of its k-mers, and the caller's state.
+#[derive(Default)]
+struct WalkWorker<T> {
+    path: Vec<u8>,
+    stack: Vec<(usize, usize, u8)>,
+    set: Vec<u8>,
+    piece: Option<(usize, usize)>,
+    piece_sets: Vec<usize>,
+    state: T,
+}
+
+impl<T> WalkWorker<T> {
+    // As CheckWorker::visit, with the visited bits given; a node whose k-mer is known extends the
+    // current piece.
+    fn visit(&mut self, v: usize, from_root: bool, k: usize, visited: &[std::sync::atomic::AtomicU64]) -> bool {
+        use std::sync::atomic::Ordering;
+        let bit = 1_u64 << (v % 64);
+        let word = &visited[v / 64];
+        if self.path.len() >= k || from_root {
+            if word.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                return false;
+            }
+            if self.path.len() >= k {
+                let end = self.path.len();
+                self.piece = match self.piece {
+                    Some((start, e)) if e + 1 == end => Some((start, end)),
+                    None => Some((end - k, end)),
+                    Some(_) => unreachable!("a piece not closed before the path changed"),
+                };
+                self.piece_sets.push(v);
+            }
+            true
+        } else {
+            word.load(Ordering::Relaxed) & bit == 0
+        }
+    }
+
+    fn close_piece<F: Fn(&mut T, &[usize], &[u8])>(&mut self, f: &F) {
+        if let Some((start, end)) = self.piece.take() {
+            f(&mut self.state, &self.piece_sets, &self.path[start..end]);
+            self.piece_sets.clear();
+        }
+    }
+
+    fn push_children<SS: SubsetSeq>(&mut self, v: usize, sbwt: &SbwtIndex<SS>) {
+        self.set.clear();
+        sbwt.sbwt.append_set_to_buf(v, &mut self.set);
+        for &c in self.set.iter() {
+            let w = sbwt.lf_step(v, c as usize);
+            sbwt.prefetch_lf_step(w, 0); // Its set is read when it is visited
+            self.stack.push((w, self.path.len(), DNA_ALPHABET[c as usize]));
+        }
+    }
+}
+
 fn complement(c: u8) -> u8 {
     match c {
         b'A' => b'T',
@@ -2192,6 +2344,34 @@ mod tests {
                 let ranks = sbwt.lookup_kmers(&slices, false);
                 assert_eq!(sbwt.lookup_ranks(&slices, None), ranks);
                 assert_eq!(sbwt.lookup_ranks(&slices, Some(&lcs)), ranks);
+            }
+        }
+    }
+    // visit_kmer_pieces_par gives every k-mer of the index exactly once, with its set: the same as
+    // visit_all_kmers_with_sets, with and without reverse complements, with a circular sequence.
+    #[test]
+    fn visit_kmer_pieces_par_matches_serial_walk() {
+        let k = 9;
+        let mut seqs: Vec<Vec<u8>> = (0..20_u64).map(|i| crate::util::gen_random_dna_string(120 + 13 * i as usize, 900 + i)).collect();
+        let circle = crate::util::gen_random_dna_string(40, 999);
+        let mut circular = circle.clone();
+        circular.extend_from_slice(&circle[..k]); // A circular sequence: every k-mer has a predecessor
+        seqs.push(circular);
+        for rc in [false, true] {
+            let (sbwt, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).run();
+            let mut expected = Vec::new();
+            sbwt.visit_all_kmers_with_sets(|v, x| expected.push((v, x.to_vec())));
+            expected.sort();
+            for n_threads in [1, 4] {
+                let states: Vec<Vec<(usize, Vec<u8>)>> = sbwt.visit_kmer_pieces_par(n_threads, |state: &mut Vec<(usize, Vec<u8>)>, sets, seq| {
+                    assert_eq!(seq.len() + 1, sets.len() + k);
+                    for (j, &v) in sets.iter().enumerate() {
+                        state.push((v, seq[j..j + k].to_vec()));
+                    }
+                });
+                let mut got: Vec<(usize, Vec<u8>)> = states.into_iter().flatten().collect();
+                got.sort();
+                assert_eq!(got, expected, "rc {} threads {}", rc, n_threads);
             }
         }
     }

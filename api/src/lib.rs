@@ -206,6 +206,8 @@ mod matching_statistics_bv;
 pub use matching_statistics_bv::MatchingStatisticsBvIndex;
 mod query_batch;
 pub use query_batch::{QueryBatch, SeqRecordStream};
+mod remove_revcomp;
+pub use remove_revcomp::{RemoveRevComp, RemoveRevCompResult, RemoveRevCompStats};
 
 mod subsetseq;
 pub use subsetseq::*;
@@ -225,7 +227,7 @@ mod one_orientation;
 pub use one_orientation::{select_one_orientation, OrientationSelectionStats};
 
 mod set_operations;
-pub use set_operations::{MergeInterleaving, ThreeWayInterleaving, result_k_minus_1_marks, merge, merge_without_cleanup, merge_with_removed_positions, intersect, intersect_with_removed_positions, difference, difference_with_removed_positions, filter, filter_with_removed_positions};
+pub use set_operations::{MergeInterleaving, ThreeWayInterleaving, result_k_minus_1_marks, merge, merge_without_cleanup, merge_with_removed_positions, intersect, intersect_with_removed_positions, difference, difference_with_removed_positions, filter, filter_with_removed_positions, found_in_either_orientation, canonical_intersect, canonical_difference, canonical_union_filter, canonical_union_rebuild};
 
 mod atomic_bitmap;
 

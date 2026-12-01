@@ -1613,15 +1613,6 @@ fn transform_index(index: SbwtIndexVariant, target_type: &str) -> SbwtIndexVaria
     }
 }
 
-// A temporary file of remove-revcomp, deleted when this is dropped (also when the command stops
-// with a panic).
-struct TempPath(PathBuf);
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 // `sbwt remove-revcomp`: an index with one orientation of every k-mer pair, from an existing index,
 // without the original data (exactly half the k-mers for an index built with reverse complements;
@@ -1653,9 +1644,11 @@ fn remove_revcomp_command(matches: &clap::ArgMatches) {
     }
 }
 
-// remove_revcomp_command on the index of type SS (`wrap` puts it back into the enum). Returns
-// whether an index was written.
-fn remove_revcomp<SS: SubsetSeq + Send + Sync>(mut sbwt: SbwtIndex<SS>, wrap: fn(SbwtIndex<SS>) -> SbwtIndexVariant, matches: &clap::ArgMatches,
+// remove_revcomp_command on the index of type SS (`wrap` puts it back into the enum), with
+// sbwt::RemoveRevComp: the suffix group marks from index.sufgroups, else from index.lcs, else
+// computed; the new index is built in the type of the input and converted to --type if that differs.
+// Returns whether an index was written.
+fn remove_revcomp<SS: SubsetSeq + Send + Sync>(sbwt: SbwtIndex<SS>, wrap: fn(SbwtIndex<SS>) -> SbwtIndexVariant, matches: &clap::ArgMatches,
         indexfile: &Path, out_prefix: &Path, mut sbwt_out: BufWriter<File>) -> bool {
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
     let mem_gb = *matches.get_one::<usize>("mem-gb").unwrap();
@@ -1671,108 +1664,55 @@ fn remove_revcomp<SS: SubsetSeq + Send + Sync>(mut sbwt: SbwtIndex<SS>, wrap: fn
         k, n_kmers_in, n_sets_in - n_kmers_in, dummy_share(n_kmers_in, n_sets_in), precalc_length,
         if marked { ", a one-orientation index" } else { "" });
 
-    // 1. The unitigs, with the suffix group marks of the index
-    let t = std::time::Instant::now();
-    if !sbwt.sbwt().has_select_support() {
-        log::info!("Building select support for the unitig export");
-        sbwt.build_select();
-    }
-    let unitigs_path = TempPath(temp_dir.join(format!("remove-revcomp-{}-unitigs.fna", std::process::id())));
-    let sufgroups = {
-        let sufgroups_path = indexfile.with_extension("sufgroups");
-        let lcs_path = default_lcs_path(indexfile);
-        let dbg = if sufgroups_path.exists() {
-            log::info!("Using the suffix group marks at {}", sufgroups_path.display());
-            let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&sufgroups_path).unwrap())).unwrap();
-            assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks in {} do not belong to the index", sufgroups_path.display());
-            Dbg::new_with_k_minus_1_marks(&sbwt, sufgroups.into_marks())
-        } else if lcs_path.exists() {
-            log::info!("Computing the suffix group marks from the LCS array at {}", lcs_path.display());
-            let lcs = LcsArray::load(&mut std::io::BufReader::new(File::open(&lcs_path).unwrap())).unwrap();
-            Dbg::new(&sbwt, Some(&lcs), n_threads)
-        } else {
-            log::info!("No suffix group marks or LCS array next to the index: computing the suffix group marks from the index");
-            Dbg::new(&sbwt, None, n_threads)
-        };
-        log::info!("Exporting the unitigs to {}", unitigs_path.0.display());
-        let mut out = BufWriter::new(File::create(&unitigs_path.0).unwrap());
-        dbg.parallel_export_unitigs(&mut out, n_threads);
-        out.flush().unwrap();
-        Sufgroups::new(dbg.into_marks().0)
+    let sufgroups_path = indexfile.with_extension("sufgroups");
+    let lcs_path = default_lcs_path(indexfile);
+    let sufgroups = if sufgroups_path.exists() {
+        log::info!("Using the suffix group marks at {}", sufgroups_path.display());
+        let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&sufgroups_path).unwrap())).unwrap();
+        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks in {} do not belong to the index", sufgroups_path.display());
+        Some(sufgroups)
+    } else if lcs_path.exists() {
+        log::info!("Computing the suffix group marks from the LCS array at {}", lcs_path.display());
+        let lcs = LcsArray::load(&mut std::io::BufReader::new(File::open(&lcs_path).unwrap())).unwrap();
+        Some(Sufgroups::from_lcs(&lcs, k))
+    } else {
+        log::info!("No suffix group marks or LCS array next to the index: computing the suffix group marks from the index");
+        None
     };
-    let t_export = t.elapsed().as_secs_f64();
 
-    // 2. One orientation of every pair
-    let t = std::time::Instant::now();
-    let kept_path = TempPath(temp_dir.join(format!("remove-revcomp-{}-kept.fna", std::process::id())));
-    log::info!("Selecting one k-mer of every reverse complement pair into {}", kept_path.0.display());
-    let stats = {
-        let reader = MySeqReader { inner: DynamicFastXReader::from_file(&unitigs_path.0).unwrap() };
-        let mut out = BufWriter::new(File::create(&kept_path.0).unwrap());
-        let stats = sbwt::select_one_orientation(&sbwt, &sufgroups, reader, &mut out, n_threads).unwrap();
-        out.flush().unwrap();
-        stats
-    };
-    drop(unitigs_path);
-    drop(sufgroups);
-    let t_select = t.elapsed().as_secs_f64();
-    assert_eq!(stats.n_kmers_in, n_kmers_in, "the unitigs do not have the k-mers of the index exactly once");
+    let mut task = sbwt::RemoveRevComp::new(sbwt).n_threads(n_threads).mem_gb(mem_gb).temp_dir(temp_dir)
+        .build_lcs(build_lcs).build_sufgroups(build_sufgroups);
+    if let Some(sufgroups) = sufgroups {
+        task = task.sufgroups(sufgroups);
+    }
+    let sbwt::RemoveRevCompResult { index, lcs, sufgroups, stats } = task.run();
+    let selection = &stats.selection;
     log::info!("Unitigs: {} (kept whole {}, dropped {}, split {}); k-mers without their reverse complement in the index: {} ({:.2}%), all kept; sequences written: {} ({} k-mers, {} characters)",
-        stats.n_unitigs, stats.n_unitigs_whole, stats.n_unitigs_dropped, stats.n_unitigs_split, stats.n_unpaired,
-        100.0 * stats.n_unpaired as f64 / n_kmers_in.max(1) as f64, stats.n_sequences_out, stats.n_kmers_out, stats.n_chars_out);
+        selection.n_unitigs, selection.n_unitigs_whole, selection.n_unitigs_dropped, selection.n_unitigs_split, selection.n_unpaired,
+        100.0 * selection.n_unpaired as f64 / n_kmers_in.max(1) as f64, selection.n_sequences_out, selection.n_kmers_out, selection.n_chars_out);
 
     // Nothing to remove: the index is marked, or already was
-    if stats.n_kmers_out == n_kmers_in {
-        drop(kept_path);
-        if marked {
-            log::info!("No k-mer has its reverse complement in the index, and the index is marked as a one-orientation index already: nothing to do, nothing written");
-            return false;
-        }
+    if !stats.rebuilt && marked {
+        log::info!("No k-mer has its reverse complement in the index, and the index is marked as a one-orientation index already: nothing to do, nothing written");
+        return false;
+    }
+    let mut index = wrap(index);
+    let same_type = matches!((&index, target_type.as_str()),
+        (SbwtIndexVariant::SubsetMatrix(_), "bit_matrix") | (SbwtIndexVariant::SubsetCorrectionSets(_), "correction_sets") | (SbwtIndexVariant::SubsetInterleavedMatrix(_), "interleaved_matrix"));
+    if !same_type {
+        index = transform_index(index, &target_type);
+        index.set_rev_comp_property(RevCompProperty::Disjoint); // Not kept by the conversion
+    }
+    if !stats.rebuilt {
         log::info!("No k-mer has its reverse complement in the index: nothing to remove. Writing the index marked as a one-orientation index (searched in both orientations) to {}", path_with(out_prefix, ".sbwt").display());
-        let mut index = transform_index(wrap(sbwt), &target_type);
-        index.set_rev_comp_property(RevCompProperty::Disjoint);
-        let n_bytes = index.serialize(&mut sbwt_out).unwrap();
-        sbwt_out.flush().unwrap();
-        log::info!("Wrote sbwt index: {} bytes", n_bytes);
-        return true;
     }
-    drop(sbwt); // The input index is not needed any more
-
-    // 3. The orientations, and the new index from the kept sequences in those orientations
-    let t = std::time::Instant::now();
-    log::info!("Choosing the orientations of the kept sequences");
-    let orientations = sbwt::optimize_unitig_orientation(MySeqReader { inner: DynamicFastXReader::from_file(&kept_path.0).unwrap() }, k);
-    let n_reversed = orientations.iter().filter(|o| **o == sbwt::Orientation::Reverse).count();
-    let t_reorient = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    log::info!("Building the one-orientation index ({} of {} sequences reverse complemented)", n_reversed, orientations.len());
-    let reader = SeqStreamWithOrientations::new(MySeqReader { inner: DynamicFastXReader::from_file(&kept_path.0).unwrap() }, orientations);
-    macro_rules! build {
-        ($ss:ty, $variant:path) => {{
-            let builder = BitPackedKmerSortingDisk::new(reader, k).subset_seq::<$ss>().mem_gb(mem_gb).temp_dir(temp_dir)
-                .n_threads(n_threads).one_orientation(true).build_lcs(build_lcs).precalc_length(precalc_length);
-            if build_sufgroups {
-                let (sbwt, lcs, sufgroups) = builder.run_with_sufgroups();
-                ($variant(sbwt), lcs, Some(sufgroups))
-            } else {
-                let (sbwt, lcs) = builder.run();
-                ($variant(sbwt), lcs, None)
-            }
-        }};
-    }
-    let (index, lcs, sufgroups) = match target_type.as_str() {
-        "bit_matrix" => build!(SubsetMatrix, SbwtIndexVariant::SubsetMatrix),
-        "correction_sets" => build!(SubsetCorrectionSets, SbwtIndexVariant::SubsetCorrectionSets),
-        "interleaved_matrix" => build!(SubsetInterleavedMatrix, SbwtIndexVariant::SubsetInterleavedMatrix),
-        t => unreachable!("Unknown index type {}", t),
-    };
-    drop(kept_path);
-    let t_build = t.elapsed().as_secs_f64();
-
     let (n_kmers_out, n_sets_out) = (index.n_kmers(), index.n_sets());
     let sbwt_bytes = index.serialize(&mut sbwt_out).unwrap();
     sbwt_out.flush().unwrap();
     log::info!("Wrote sbwt index to {}: {} bytes ({:.2} bits / k-mer)", path_with(out_prefix, ".sbwt").display(), sbwt_bytes, sbwt_bytes as f64 * 8.0 / n_kmers_out.max(1) as f64);
+    if !stats.rebuilt {
+        return true;
+    }
     if let Some(lcs) = lcs {
         let path = path_with(out_prefix, ".lcs");
         let n = lcs.serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
@@ -1784,20 +1724,15 @@ fn remove_revcomp<SS: SubsetSeq + Send + Sync>(mut sbwt: SbwtIndex<SS>, wrap: fn
         log::info!("Wrote suffix group marks to {}: {} bytes", path.display(), n);
     }
 
-    // Report and checks
+    // Report
     let in_bytes = std::fs::metadata(indexfile).map(|m| m.len()).unwrap_or(0);
     log::info!("Output index: {} k-mers ({:.2}% of the input), {} SBWT sets, {} dummy sets ({:.2}% of the k-mers; input {:.2}%), {} bytes ({:.1}% of the input file)",
         n_kmers_out, 100.0 * n_kmers_out as f64 / n_kmers_in.max(1) as f64, n_sets_out, n_sets_out - n_kmers_out,
         dummy_share(n_kmers_out, n_sets_out), dummy_share(n_kmers_in, n_sets_in), sbwt_bytes, 100.0 * sbwt_bytes as f64 / in_bytes.max(1) as f64);
-    log::info!("Time: unitigs {:.1} s, selection {:.1} s, orientations {:.1} s, build {:.1} s, total {:.1} s",
-        t_export, t_select, t_reorient, t_build, total_start.elapsed().as_secs_f64());
+    log::info!("Time: unitigs {:.1} s, selection {:.1} s, orientations {:.1} s ({} sequences reverse complemented), build {:.1} s, total {:.1} s",
+        stats.t_export, stats.t_select, stats.t_reorient, stats.n_reversed, stats.t_build, total_start.elapsed().as_secs_f64());
     if dummy_share(n_kmers_out, n_sets_out) > 1.5 * dummy_share(n_kmers_in, n_sets_in) + 1.0 {
         log::warn!("The share of dummy sets grew from {:.2}% to {:.2}% of the k-mers", dummy_share(n_kmers_in, n_sets_in), dummy_share(n_kmers_out, n_sets_out));
-    }
-    assert_eq!(stats.n_kmers_out, n_kmers_out, "the new index does not have the selected k-mers");
-    if k % 2 == 1 {
-        // Every k-mer without a reverse complement is kept, and one of every pair
-        assert_eq!(2 * n_kmers_out, n_kmers_in + stats.n_unpaired, "the new index does not have one k-mer of every pair");
     }
     true
 }

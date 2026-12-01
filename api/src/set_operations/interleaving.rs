@@ -160,15 +160,22 @@ impl MergeInterleaving {
     /// The `optimize_peak_ram` flag enables optimizations to reduce the RAM peak at the expense of running time.
     /// `n_threads` is the number of parallel threads.
     pub fn new<SS: SubsetSeq + Send + Sync>(index1: &SbwtIndex::<SS>, index2: &SbwtIndex<SS>, optimize_peak_ram: bool, n_threads: usize) -> MergeInterleaving {
+        // The set operations compare k-mers as strings: on one-orientation indexes, a k-mer in one
+        // index and its reverse complement in the other would count as different k-mers.
+        assert!(index1.rev_comp_property() != crate::RevCompProperty::Disjoint && index2.rev_comp_property() != crate::RevCompProperty::Disjoint,
+            "set operations on one-orientation (Disjoint) indexes are not supported yet");
+        Self::new_unchecked(index1, index2, optimize_peak_ram, n_threads)
+    }
+
+    // MergeInterleaving::new without the check of the inputs, for the set operations in both
+    // orientations (set_operations::canonical), which merge one-orientation indexes that share no
+    // k-mer in either orientation.
+    pub(crate) fn new_unchecked<SS: SubsetSeq + Send + Sync>(index1: &SbwtIndex::<SS>, index2: &SbwtIndex<SS>, optimize_peak_ram: bool, n_threads: usize) -> MergeInterleaving {
 
         use CharVector::*;
 
         let k = index1.k();
         assert_eq!(k, index2.k());
-        // The set operations compare k-mers as strings: on one-orientation indexes, a k-mer in one
-        // index and its reverse complement in the other would count as different k-mers.
-        assert!(index1.rev_comp_property() != crate::RevCompProperty::Disjoint && index2.rev_comp_property() != crate::RevCompProperty::Disjoint,
-            "set operations on one-orientation (Disjoint) indexes are not supported yet");
 
         log::info!("Computing merge interleaving: index1 has {} sets ({} k-mers), index2 has {} sets ({} k-mers), k={}",
             index1.n_sets(), index1.n_kmers(), index2.n_sets(), index2.n_kmers(), k);
