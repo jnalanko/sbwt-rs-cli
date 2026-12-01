@@ -925,7 +925,6 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
     // 2. --lcs-file given: the LCS array from that file;
     // 3. otherwise the LCS array next to the index (index.lcs) if it exists, else the suffix group
     //    marks next to it (index.sufgroups), else the marks computed from the index and saved there.
-    // The suffix group marks do not support a one-orientation index yet (both orientations).
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
     let sufgroups_filename = matches.get_one::<std::path::PathBuf>("sufgroups-file");
     let load_lcs = |f: &std::path::Path| -> Option<LcsArray> {
@@ -934,14 +933,7 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
             Err(_) => None,
         }
     };
-    // Checked before the marks are loaded or computed; a non-zero exit status.
-    fn refuse_one_orientation() -> ! {
-        log::error!("Matching statistics with the suffix group marks do not support a one-orientation index yet: give the LCS array (--lcs-file, or build-lcs)");
-        std::process::exit(1);
-    }
-    let disjoint = index.rev_comp_property() == RevCompProperty::Disjoint;
     let support = if let Some(f) = sufgroups_filename {
-        if disjoint { refuse_one_orientation(); }
         if let Some(lcs_f) = lcs_filename {
             log::warn!("Both --sufgroups-file and --lcs-file given -> the suffix group marks; the LCS array {} is not used", lcs_f.display());
         }
@@ -963,8 +955,6 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
         if let Some(lcs) = load_lcs(&lcs_path) {
             log::info!("Loading LCS array from default filename {} (use --lcs-file to change, or --sufgroups-file for the suffix group marks)", lcs_path.display());
             MsSupport::Lcs(lcs)
-        } else if disjoint {
-            refuse_one_orientation();
         } else if sufgroups_path.exists() {
             log::info!("No LCS array at {} -> the suffix group marks at {} (use --sufgroups-file to change)", lcs_path.display(), sufgroups_path.display());
             MsSupport::Sufgroups(load_sufgroups_for_lookup(&sufgroups_path, &index))

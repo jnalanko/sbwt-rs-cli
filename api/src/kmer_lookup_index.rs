@@ -25,8 +25,8 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
 impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
 
     /// Create a new k-mer lookup index from an SBWT index and its suffix group marks.
-    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint, one-orientation
-    /// indexes are not supported yet).
+    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint: a
+    /// one-orientation index, searched in both orientations).
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
         let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
