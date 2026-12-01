@@ -165,6 +165,10 @@ impl MergeInterleaving {
 
         let k = index1.k();
         assert_eq!(k, index2.k());
+        // The set operations compare k-mers as strings: on one-orientation indexes, a k-mer in one
+        // index and its reverse complement in the other would count as different k-mers.
+        assert!(index1.rev_comp_property() != crate::RevCompProperty::Disjoint && index2.rev_comp_property() != crate::RevCompProperty::Disjoint,
+            "set operations on one-orientation (Disjoint) indexes are not supported yet");
 
         log::info!("Computing merge interleaving: index1 has {} sets ({} k-mers), index2 has {} sets ({} k-mers), k={}",
             index1.n_sets(), index1.n_kmers(), index2.n_sets(), index2.n_kmers(), k);

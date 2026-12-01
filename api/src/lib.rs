@@ -204,6 +204,8 @@ mod kmer_lookup_index;
 pub use kmer_lookup_index::{KmerLookupIndex, Sufgroups};
 mod matching_statistics_bv;
 pub use matching_statistics_bv::MatchingStatisticsBvIndex;
+mod query_batch;
+pub use query_batch::{QueryBatch, SeqRecordStream};
 
 mod subsetseq;
 pub use subsetseq::*;

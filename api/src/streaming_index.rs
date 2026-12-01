@@ -435,12 +435,12 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
 }
 
 /// Number of queries searched in lockstep by [MatchingStatisticsIndex::matching_statistics_batched].
-const MS_BATCH: usize = 32;
+const MS_SLOTS: usize = 32;
 
 impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
 
     /// [MatchingStatisticsIndex::matching_statistics] of every query of `queries`, searched in
-    /// mini batches: result `r` is that of `queries[r]`. See
+    /// 32 slots: result `r` is that of `queries[r]`. See
     /// [MatchingStatisticsIndex::matching_statistics_batched_with].
     pub fn matching_statistics_batched(&self, queries: &[&[u8]]) -> Vec<Vec<(usize, Range<usize>)>> {
         let mut results: Vec<Vec<(usize, Range<usize>)>> = queries.iter().map(|q| Vec::with_capacity(q.len())).collect();
@@ -478,11 +478,11 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
     #[allow(non_snake_case)]
     fn batched_core(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
         let (n, k) = (self.n, self.k);
-        for (b, batch) in queries.chunks(MS_BATCH).enumerate() {
-            let base = b * MS_BATCH;
-            let mut pos = [0_usize; MS_BATCH];
-            let mut len = [0_usize; MS_BATCH]; // Match length
-            let mut I: [Range<usize>; MS_BATCH] = std::array::from_fn(|_| 0..n);
+        for (b, batch) in queries.chunks(MS_SLOTS).enumerate() {
+            let base = b * MS_SLOTS;
+            let mut pos = [0_usize; MS_SLOTS];
+            let mut len = [0_usize; MS_SLOTS]; // Match length
+            let mut I: [Range<usize>; MS_SLOTS] = std::array::from_fn(|_| 0..n);
             // Bit q of `extending` (`contracting`) is set iff the next step of query q is an
             // extension (a contraction). Finished queries are in neither.
             let (mut extending, mut contracting) = (0_u64, 0_u64);
@@ -794,7 +794,7 @@ mod tests {
 
     // matching_statistics_batched (and _with) gives what matching_statistics gives for every
     // query: indexes with and without reverse complements, of two subset sequence types, several
-    // k; query counts around the batch size; mosaic queries of indexed pieces (some substituted,
+    // k; query counts around the number of slots; mosaic queries of indexed pieces (some substituted,
     // some reverse-complemented) and random pieces, with N, empty queries and queries shorter
     // than k.
     #[test]

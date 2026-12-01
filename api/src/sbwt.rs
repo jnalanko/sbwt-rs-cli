@@ -510,22 +510,22 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         Some(left..right)
     }
 
-    // Like search_from, but searches a mini batch of BATCH_SIZE patterns in lockstep, pattern q
+    // Like search_from, but searches a wave of WAVE patterns in lockstep, pattern q
     // starting from intervals[q], which lets the CPU overlap the memory accesses of the
     // independent searches: one pattern column at a time, one LF step for every pattern still
     // found, with the memory of each pattern's next step prefetched as soon as its current step is
-    // taken. All patterns must have the same length. Requires BATCH_SIZE <= 64. Returns the
+    // taken. All patterns must have the same length. Requires WAVE <= 64. Returns the
     // interval of a pattern that is found, and for a pattern that is not found how many of its
     // characters were consumed, including the one whose step failed (0 if the starting interval
     // is empty): `Err(n)` means that `pattern[..n]` extends the starting interval to nothing.
     // Both ends of an interval are ranked with one rank_pair query and prefetched with one
     // prefetch_rank_pair call.
-    pub(crate) fn search_mini_batch_from_len<const BATCH_SIZE: usize>(
+    pub(crate) fn search_wave_from_len<const WAVE: usize>(
         &self,
-        mut intervals: [std::ops::Range<usize>; BATCH_SIZE],
-        patterns: &[&[u8]; BATCH_SIZE],
-    ) -> [Result<std::ops::Range<usize>, usize>; BATCH_SIZE] {
-        assert!(BATCH_SIZE <= 64, "the mini batch is tracked with a 64-bit mask");
+        mut intervals: [std::ops::Range<usize>; WAVE],
+        patterns: &[&[u8]; WAVE],
+    ) -> [Result<std::ops::Range<usize>, usize>; WAVE] {
+        assert!(WAVE <= 64, "the wave is tracked with a 64-bit mask");
         let len = patterns[0].len();
         debug_assert!(patterns.iter().all(|p| p.len() == len));
         // Prefetches the memory of the step of `pattern` in column `col` from `interval`
@@ -537,7 +537,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                 }
             }
         };
-        let mut consumed = [0_usize; BATCH_SIZE];
+        let mut consumed = [0_usize; WAVE];
         // Bit q is set iff the interval of pattern q is non-empty so far.
         let mut alive = 0_u64;
         for (q, interval) in intervals.iter().enumerate() {
@@ -650,6 +650,72 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// per k - l + 1 of them, where l is the length at which a search fails.
     pub fn lookup_kmers(&self, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<usize>>> {
         crate::kmer_lookup_index::lookup_kmers_queued::<SS, &[u8], 32, 16>(self, queries, both_orientations)
+    }
+
+    /// The colex interval of every k'-mer (every window of length `k_prime`) of every query, for
+    /// k' <= k: `None` if the k'-mer is not in the index. Result `r` is that of `queries[r]`, with
+    /// one value per k'-mer. With k' < k an interval can hold several SBWT sets (all those whose
+    /// k-mer ends with the k'-mer); with k' = k it holds one ([SbwtIndex::lookup_ranks]).
+    ///
+    /// With `lcs`, the intervals come from the matching statistics of the queries
+    /// ([MatchingStatisticsIndex::matching_statistics_batched](crate::MatchingStatisticsIndex::matching_statistics_batched)),
+    /// shortened to k' with the LCS array where the match is at least k' long. Without, every
+    /// k'-mer is searched from scratch, in waves of 16 searches with prefetching. The suffix-group
+    /// bit vector cannot be used here: it only shortens a match from k to k - 1.
+    ///
+    /// Only the k'-mers as they are in the queries are searched, not their reverse complements.
+    /// Panics if `k_prime` is 0 or larger than k.
+    pub fn lookup_ranges(&self, queries: &[&[u8]], k_prime: usize, lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<std::ops::Range<usize>>>> {
+        use crate::ContractLeft;
+        assert!(k_prime > 0 && k_prime <= self.k, "k' = {} must be in 1..=k (k = {})", k_prime, self.k);
+        if let Some(lcs) = lcs {
+            assert_eq!(lcs.len(), self.n_sets(), "the LCS array does not belong to the index");
+            let ms = crate::MatchingStatisticsIndex::new(self, lcs).matching_statistics_batched(queries);
+            return ms.into_iter().map(|m| {
+                m.into_iter().skip(k_prime - 1).map(|(d, interval)| if d >= k_prime { Some(lcs.contract_left(interval, k_prime)) } else { None }).collect()
+            }).collect();
+        }
+        const WAVE: usize = 16;
+        let l = self.prefix_lookup_table.prefix_length;
+        let skip = if k_prime >= l { l } else { 0 }; // Characters taken from the prefix lookup table
+        let mut results: Vec<Vec<Option<std::ops::Range<usize>>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k_prime)]).collect();
+        let windows: Vec<(usize, usize)> = queries.iter().enumerate()
+            .flat_map(|(r, q)| (0..(q.len() + 1).saturating_sub(k_prime)).map(move |j| (r, j))).collect();
+        for wave in windows.chunks(WAVE) {
+            // A last wave of fewer windows is padded with repeats of its first window
+            let pick = |i: usize| *wave.get(i).unwrap_or(&wave[0]);
+            let starts: [std::ops::Range<usize>; WAVE] = std::array::from_fn(|i| {
+                let (r, j) = pick(i);
+                if skip > 0 { self.prefix_lookup_table.lookup(&queries[r][j..j + skip]) } else { 0..self.n_sets() }
+            });
+            let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| {
+                let (r, j) = pick(i);
+                &queries[r][j + skip..j + k_prime]
+            });
+            let found = self.search_wave_from_len(starts, &patterns);
+            for (i, &(r, j)) in wave.iter().enumerate() {
+                if let Ok(interval) = &found[i] {
+                    results[r][j] = Some(interval.clone());
+                }
+            }
+        }
+        results
+    }
+
+    /// The colex rank of every k-mer of every query, `None` if the k-mer is not in the index:
+    /// [SbwtIndex::lookup_ranges] with k' = k, where every interval found holds one SBWT set.
+    /// With `lcs`, from the matching statistics; without, the same as
+    /// [SbwtIndex::lookup_kmers] (forward only), which searches from scratch with skips.
+    pub fn lookup_ranks(&self, queries: &[&[u8]], lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<usize>>> {
+        match lcs {
+            Some(_) => self.lookup_ranges(queries, self.k, lcs).into_iter().map(|read| {
+                read.into_iter().map(|interval| interval.map(|interval| {
+                    debug_assert_eq!(interval.len(), 1);
+                    interval.start
+                })).collect()
+            }).collect(),
+            None => self.lookup_kmers(queries, false),
+        }
     }
 
     /// Calls `f` once on every k-mer of the index (not the dummy k-mers), in no particular order,
@@ -1622,13 +1688,13 @@ mod tests {
     use crate::builder::BitPackedKmerSortingMem;
     use super::*;
 
-    // search_mini_batch_from_len agrees with search_from, and the characters it consumes are where
+    // search_wave_from_len agrees with search_from, and the characters it consumes are where
     // the search fails.
-    fn check_search_mini_batch<SS: SubsetSeq + Send, const B: usize>(sbwt: &SbwtIndex<SS>, patterns: &[Vec<u8>]) {
+    fn check_search_wave<SS: SubsetSeq + Send, const B: usize>(sbwt: &SbwtIndex<SS>, patterns: &[Vec<u8>]) {
         for chunk in patterns.chunks_exact(B) {
             let batch: [&[u8]; B] = std::array::from_fn(|q| chunk[q].as_slice());
             let full = std::array::from_fn(|_| 0..sbwt.n_sets());
-            let with_len = sbwt.search_mini_batch_from_len(full, &batch);
+            let with_len = sbwt.search_wave_from_len(full, &batch);
             for q in 0..B {
                 let expected = sbwt.search_from(0..sbwt.n_sets(), batch[q]);
                 match &with_len[q] {
@@ -1646,11 +1712,11 @@ mod tests {
         // An empty starting interval consumes nothing
         let batch: [&[u8]; B] = std::array::from_fn(|q| patterns[q].as_slice());
         let empty = std::array::from_fn(|_| 0..0);
-        assert!(sbwt.search_mini_batch_from_len(empty, &batch).iter().all(|r| *r == Err(0)));
+        assert!(sbwt.search_wave_from_len(empty, &batch).iter().all(|r| *r == Err(0)));
     }
 
     #[test]
-    fn search_mini_batch_from_len_matches_search_from() {
+    fn search_wave_from_len_matches_search_from() {
         use crate::{SubsetInterleavedMatrix, SubsetCorrectionSets};
         let seqs: Vec<Vec<u8>> = (0..6_u64).map(|i| crate::util::gen_random_dna_string(200 + 31 * i as usize, 77 + i)).collect();
         for len in [5, 9, 31] { // Shorter and longer than the lookup table (8)
@@ -1674,12 +1740,12 @@ mod tests {
                 .subset_seq::<SubsetInterleavedMatrix>().run().0;
             let correction_sets = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true)
                 .subset_seq::<SubsetCorrectionSets>().run().0;
-            check_search_mini_batch::<_, 1>(&matrix, &patterns);
-            check_search_mini_batch::<_, 16>(&matrix, &patterns); // The default mini batch (32:16)
-            check_search_mini_batch::<_, 32>(&matrix, &patterns);
-            check_search_mini_batch::<_, 64>(&matrix, &patterns);
-            check_search_mini_batch::<_, 16>(&interleaved, &patterns);
-            check_search_mini_batch::<_, 16>(&correction_sets, &patterns);
+            check_search_wave::<_, 1>(&matrix, &patterns);
+            check_search_wave::<_, 16>(&matrix, &patterns); // The default wave (32 slots, waves of 16)
+            check_search_wave::<_, 32>(&matrix, &patterns);
+            check_search_wave::<_, 64>(&matrix, &patterns);
+            check_search_wave::<_, 16>(&interleaved, &patterns);
+            check_search_wave::<_, 16>(&correction_sets, &patterns);
         }
     }
 
@@ -2095,6 +2161,37 @@ mod tests {
                     let counts = interleaved.count_reverse_complements(4, None);
                     assert_eq!((counts.n_kmers_checked, counts.n_rc_present, counts.n_palindromes), (interleaved.n_kmers(), present.len(), palindromes), "interleaved: {}, k = {}, rc = {}", name, k, rc);
                 }
+            }
+        }
+    }
+
+    // lookup_ranges with and without the LCS array equals searching every k'-mer on its own, for
+    // every k' from 1 to k (shorter and longer than the prefix lookup table); lookup_ranks equals
+    // the k-mer lookups.
+    #[test]
+    fn lookup_ranges_match_search() {
+        let seqs: Vec<Vec<u8>> = (0..5_u64).map(|i| crate::util::gen_random_dna_string(150 + 37 * i as usize, 91 + i)).collect();
+        let mut queries: Vec<Vec<u8>> = seqs.iter().map(|s| s[10..120].to_vec()).collect();
+        queries.push(crate::util::gen_random_dna_string(80, 5)); // Mostly not in the index
+        let mut with_n = seqs[0][..60].to_vec();
+        with_n[30] = b'N';
+        queries.push(with_n);
+        queries.push(b"ACG".to_vec());
+        queries.push(Vec::new());
+        let slices: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
+        for k in [5, 12, 31] {
+            for rc in [false, true] {
+                let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).build_lcs(true).run();
+                let lcs = lcs.unwrap();
+                for k_prime in 1..=k {
+                    let expected: Vec<Vec<Option<std::ops::Range<usize>>>> = slices.iter().map(|q| q.windows(k_prime).map(|w| sbwt.search(w)).collect()).collect();
+                    // windows() of a query shorter than k' gives nothing, as expected
+                    assert_eq!(sbwt.lookup_ranges(&slices, k_prime, None), expected, "scratch k {} k' {} rc {}", k, k_prime, rc);
+                    assert_eq!(sbwt.lookup_ranges(&slices, k_prime, Some(&lcs)), expected, "LCS k {} k' {} rc {}", k, k_prime, rc);
+                }
+                let ranks = sbwt.lookup_kmers(&slices, false);
+                assert_eq!(sbwt.lookup_ranks(&slices, None), ranks);
+                assert_eq!(sbwt.lookup_ranks(&slices, Some(&lcs)), ranks);
             }
         }
     }

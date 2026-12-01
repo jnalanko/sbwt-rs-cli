@@ -60,8 +60,8 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     /// either of them).
     pub fn streaming_search(&self, queries: &[&[u8]]) -> Vec<Vec<Option<usize>>> {
         // 32 reads in flight, their searches from scratch 16 at a time
-        const READS: usize = 32;
-        const BATCH_SIZE: usize = 16;
+        const SLOTS: usize = 32;
+        const WAVE: usize = 16;
         let k = self.k;
         let mut result: Vec<Vec<Option<usize>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
         if self.canonical {
@@ -70,12 +70,12 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
                 crate::util::reverse_complement_in_place(&mut rc);
                 rc
             }).collect();
-            both_orientations_kmers_queued::<SS, &[u8], READS, BATCH_SIZE>(self.sbwt, self.sufgroups, queries, &rcs, |r, s, x| {
+            both_orientations_kmers_queued::<SS, &[u8], SLOTS, WAVE>(self.sbwt, self.sufgroups, queries, &rcs, |r, s, x| {
                 result[r][s] = Some(x);
             });
             return result;
         }
-        restart_kmers_queued_fskip::<SS, &[u8], READS, BATCH_SIZE>(self.sbwt, self.sufgroups, queries, |r, s, x| {
+        restart_kmers_queued_fskip::<SS, &[u8], SLOTS, WAVE>(self.sbwt, self.sufgroups, queries, |r, s, x| {
             result[r][s] = Some(x);
         });
         result
@@ -243,7 +243,7 @@ enum FskipPhase {
 // The restart search with the look-ahead skip (fskip), for an index with both orientations of its
 // k-mers, over many reads at once. Calls `on_kmer(r, s, x)` for every window (k-mer) s of read r
 // that is in the index, with its colex rank x; the windows are reported in no particular order,
-// and the windows not reported are not in the index. Requires `BATCH_SIZE <= READS <= 64`.
+// and the windows not reported are not in the index. Requires `WAVE <= SLOTS <= 64`.
 //
 // The search of one read. A window found is followed by the next window with a continuation: one
 // LF step from the found k-mer with the next character of the read, or, if that fails, from the
@@ -256,7 +256,7 @@ enum FskipPhase {
 // starts a gallop to the left end of its run of found windows (probes at growing distances, then
 // a bisection), and the run is then covered by continuations instead of searches from scratch.
 //
-// Many reads at once. READS slots each hold one read and its state, in arrays indexed by slot
+// Many reads at once. SLOTS slots each hold one read and its state, in arrays indexed by slot
 // (`s_`, `phase`, `prev_kmer`, ...) and in bit masks with one bit per slot: `active` (holds a
 // read), `cont` (its next step is a continuation), `group` (that continuation is retried from the
 // suffix group), `waiting` (a search from scratch is queued) and `run_search`. A slot that has
@@ -267,19 +267,19 @@ enum FskipPhase {
 // The main loop alternates two steps until no slot holds a read:
 // - a continuation round: one continuation for every slot that has one, all independent of each
 //   other, so that their memory accesses overlap (and each prefetches the memory of its next one);
-// - the searches from scratch: when BATCH_SIZE are queued, they go out as one mini batch
-//   (SbwtIndex::search_mini_batch_from_len, with prefetching). When fewer are queued and no slot
-//   can continue (few reads, or the end of the reads), two or more go out as one mini batch padded
+// - the searches from scratch: when WAVE are queued, they go out as one wave
+//   (SbwtIndex::search_wave_from_len, with prefetching). When fewer are queued and no slot
+//   can continue (few reads, or the end of the reads), two or more go out as one wave padded
 //   with repeats of its first search (their results are not used), and a single one is searched
 //   alone.
 #[allow(non_snake_case)]
-fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize, const BATCH_SIZE: usize>(
+fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize, const WAVE: usize>(
     sbwt: &SbwtIndex<SS>,
     marks: &Sufgroups,
     reads: &'a [R],
     mut on_kmer: impl FnMut(usize, usize, usize),
 ) {
-    assert!(BATCH_SIZE <= READS && READS <= 64, "requires BATCH_SIZE <= READS <= 64");
+    assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     let (n, k) = (sbwt.n_sets(), sbwt.k());
     let table = sbwt.get_lookup_table();
     let p = table.prefix_length;
@@ -287,37 +287,37 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: us
     let extend = |I: &Range<usize>, c: usize| sbwt.lf_step(I.start, c)..sbwt.lf_step(I.end, c);
 
     // The state of each slot: its read (and the read's index in `reads`) and what it is doing
-    let mut read_of = [0_usize; READS];
-    let mut slot_read: [&'a [u8]; READS] = [&[]; READS];
-    let mut phase = [FskipPhase::Run; READS];
-    let mut s_ = [0_usize; READS]; // Run: current window
-    let mut lo_ = [0_usize; READS]; // Probe/Back: first undecided window
-    let mut t_ = [0_usize; READS]; // Probe: look-ahead window
-    let mut w_ = [0_usize; READS]; // Back: current window
-    let mut resume_x: [Option<usize>; READS] = [None; READS]; // Back: continue from the found probe t, ...
-    let mut resume_run = [false; READS]; // ... or search t + 1 from scratch (after a targeted probe), or look ahead from t + 1
-    let mut targeted = [false; READS]; // Probe: of the last window over the base of a failed continuation
+    let mut read_of = [0_usize; SLOTS];
+    let mut slot_read: [&'a [u8]; SLOTS] = [&[]; SLOTS];
+    let mut phase = [FskipPhase::Run; SLOTS];
+    let mut s_ = [0_usize; SLOTS]; // Run: current window
+    let mut lo_ = [0_usize; SLOTS]; // Probe/Back: first undecided window
+    let mut t_ = [0_usize; SLOTS]; // Probe: look-ahead window
+    let mut w_ = [0_usize; SLOTS]; // Back: current window
+    let mut resume_x: [Option<usize>; SLOTS] = [None; SLOTS]; // Back: continue from the found probe t, ...
+    let mut resume_run = [false; SLOTS]; // ... or search t + 1 from scratch (after a targeted probe), or look ahead from t + 1
+    let mut targeted = [false; SLOTS]; // Probe: of the last window over the base of a failed continuation
     let mut run_search = 0_u64; // Run: the pending step is a search from scratch (not a continuation)
-    let mut l_est = [15.min(k); READS]; // The length at which the slot's last search failed (where to look ahead)
-    let mut prev_kmer = [0_usize; READS]; // The colex rank of the k-mer the next continuation starts from
+    let mut l_est = [15.min(k); SLOTS]; // The length at which the slot's last search failed (where to look ahead)
+    let mut prev_kmer = [0_usize; SLOTS]; // The colex rank of the k-mer the next continuation starts from
     let mut active = 0_u64; // Slots that hold a read
     let mut cont = 0_u64; // Slots whose next step is a continuation
     let mut group = 0_u64; // Slots whose continuation from the k-mer failed: retried from its suffix group
     let mut waiting = 0_u64; // Slots with a search from scratch queued, of window search_win[q] ...
-    let mut search_win = [0_usize; READS];
-    let mut table_idx: [Option<usize>; READS] = [None; READS]; // ... starting from this entry of the lookup table
+    let mut search_win = [0_usize; SLOTS];
+    let mut table_idx: [Option<usize>; SLOTS] = [None; SLOTS]; // ... starting from this entry of the lookup table
     let mut next_read = 0; // The next read of `reads` to give to a slot
     // The left gallop: the found window whose run is looked for and its rank, the first window
     // of the run found so far and its rank, the first window not known absent left of it, the
     // rightmost failed probe and its length, and the ranges left by a gap in a run.
-    let mut bf_w = [0_usize; READS];
-    let mut bf_x = [0_usize; READS];
-    let mut run_s = [0_usize; READS];
-    let mut run_s_x = [0_usize; READS];
-    let mut left = [0_usize; READS];
-    let mut gd = [0_usize; READS];
-    let mut absent: [Option<(usize, usize)>; READS] = [None; READS];
-    let mut pending: [Vec<(usize, usize)>; READS] = std::array::from_fn(|_| Vec::new());
+    let mut bf_w = [0_usize; SLOTS];
+    let mut bf_x = [0_usize; SLOTS];
+    let mut run_s = [0_usize; SLOTS];
+    let mut run_s_x = [0_usize; SLOTS];
+    let mut left = [0_usize; SLOTS];
+    let mut gd = [0_usize; SLOTS];
+    let mut absent: [Option<(usize, usize)>; SLOTS] = [None; SLOTS];
+    let mut pending: [Vec<(usize, usize)>; SLOTS] = std::array::from_fn(|_| Vec::new());
 
     // The steps of a slot q from one state to the next.
     // Slot q queues the search of window win from scratch (and prefetches its lookup table entry).
@@ -632,7 +632,7 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: us
     }
 
     // Every slot takes a read, then the main loop until no slot holds one.
-    for q in 0..READS {
+    for q in 0..SLOTS {
         load!(q);
     }
     while active != 0 {
@@ -661,45 +661,45 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: us
             cont &= !(1 << q);
             handle!(q, if J.is_empty() { Err(k) } else { Ok(J.start) });
         }
-        // Searches from scratch: a full mini batch, ...
-        if waiting.count_ones() as usize >= BATCH_SIZE {
-            let mut slots = [0_usize; BATCH_SIZE];
+        // Searches from scratch: a full wave, ...
+        if waiting.count_ones() as usize >= WAVE {
+            let mut slots = [0_usize; WAVE];
             for slot in slots.iter_mut() {
                 *slot = waiting.trailing_zeros() as usize;
                 waiting &= waiting - 1;
             }
             let results = {
-                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| {
+                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| {
                     let q = slots[i];
                     start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k)
                 });
-                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_mini_batch_from_len(intervals, &patterns)
+                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_wave_from_len(intervals, &patterns)
             };
             for (i, result) in results.into_iter().enumerate() {
                 handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
             }
         } else if cont == 0 && waiting.count_ones() >= 2 {
-            // ... or, with fewer than BATCH_SIZE waiting and nothing else to do, one mini batch
+            // ... or, with fewer than WAVE waiting and nothing else to do, one wave
             // padded with repeats of its first search, ...
             let count = waiting.count_ones() as usize;
-            let mut slots = [0_usize; BATCH_SIZE];
+            let mut slots = [0_usize; WAVE];
             for slot in slots.iter_mut().take(count) {
                 *slot = waiting.trailing_zeros() as usize;
                 waiting &= waiting - 1;
             }
-            for i in count..BATCH_SIZE {
+            for i in count..WAVE {
                 slots[i] = slots[0];
             }
             let results = {
-                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| {
+                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| {
                     let q = slots[i];
                     start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k)
                 });
-                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_mini_batch_from_len(intervals, &patterns)
+                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_wave_from_len(intervals, &patterns)
             };
             for (i, result) in results.into_iter().enumerate().take(count) {
                 handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
@@ -787,11 +787,11 @@ struct RunsSlot<'a> {
 }
 
 // The reads in flight of both_orientations_kmers_queued and their transitions.
-struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const READS: usize> {
+struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> {
     sbwt: &'s SbwtIndex<SS>,
     k: usize,
     p: usize,
-    slots: [RunsSlot<'a>; READS],
+    slots: [RunsSlot<'a>; SLOTS],
     reads: &'a [R],
     rcs: &'a [Vec<u8>],
     next_read: usize,
@@ -802,7 +802,7 @@ struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, u
     on_kmer: F,
 }
 
-impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const READS: usize> RunsQueue<'a, 's, SS, R, F, READS> {
+impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> RunsQueue<'a, 's, SS, R, F, SLOTS> {
     // The next character of the continuing run of slot q (its current window is `cur`).
     #[inline]
     fn cont_char(&self, q: usize) -> usize {
@@ -1214,23 +1214,23 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
 //    `r + 1` is checked next, before its forward k-mer (in a stretch absent in both orientations,
 //    two searches per skip).
 //
-// Many reads at once, as in restart_kmers_queued_fskip: up to READS reads are in flight, each
+// Many reads at once, as in restart_kmers_queued_fskip: up to SLOTS reads are in flight, each
 // doing these steps as a small state machine (RunsQueue). In each round, every read in a run does
 // its continuation (prefetched when it was set up; from the suffix group in the next round if the
 // direct extension fails, with the marks prefetched). Every search from scratch (the start of a
 // run, a probe of a gallop or bisection) waits in a queue with its prefix lookup table entry
-// prefetched, and whenever at least BATCH_SIZE reads wait, BATCH_SIZE of them are searched
-// together with SbwtIndex::search_mini_batch_from_len; when fewer wait and no read can continue,
-// they are searched one at a time. Requires BATCH_SIZE <= READS <= 64.
+// prefetched, and whenever at least WAVE reads wait, WAVE of them are searched
+// together with SbwtIndex::search_wave_from_len; when fewer wait and no read can continue,
+// they are searched one at a time. Requires WAVE <= SLOTS <= 64.
 #[allow(non_snake_case)]
-fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize, const BATCH_SIZE: usize>(
+fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize, const WAVE: usize>(
     sbwt: &SbwtIndex<SS>,
     marks: &Sufgroups,
     reads: &'a [R],
     rcs: &'a [Vec<u8>],
     on_kmer: impl FnMut(usize, usize, usize),
 ) {
-    assert!(BATCH_SIZE <= READS && READS <= 64, "requires BATCH_SIZE <= READS <= 64");
+    assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     assert_eq!(reads.len(), rcs.len());
     let (n, k) = (sbwt.n_sets(), sbwt.k());
     let table = sbwt.get_lookup_table();
@@ -1238,7 +1238,7 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS
     assert!(p <= k, "the prefix lookup table is longer than k");
     let extend = |I: &Range<usize>, c: usize| sbwt.lf_step(I.start, c)..sbwt.lf_step(I.end, c);
     let empty: &[u8] = &[];
-    let mut queue = RunsQueue::<SS, R, _, READS> {
+    let mut queue = RunsQueue::<SS, R, _, SLOTS> {
         sbwt,
         k,
         p,
@@ -1263,7 +1263,7 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS
         (I, &seq[s.search_win + p..s.search_win + k])
     }
 
-    for q in 0..READS {
+    for q in 0..SLOTS {
         queue.load(q);
     }
     while queue.active != 0 {
@@ -1293,17 +1293,17 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS
             queue.handle(q, if J.is_empty() { Err(k) } else { Ok(J.start) });
         }
         // Searches from scratch.
-        if queue.waiting.count_ones() as usize >= BATCH_SIZE {
-            let mut slots = [0_usize; BATCH_SIZE];
+        if queue.waiting.count_ones() as usize >= WAVE {
+            let mut slots = [0_usize; WAVE];
             for slot in slots.iter_mut() {
                 *slot = queue.waiting.trailing_zeros() as usize;
                 queue.waiting &= queue.waiting - 1;
             }
             let results = {
-                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| start_of(&queue.slots[slots[i]], &table.ranges, n, p, k));
-                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_mini_batch_from_len(intervals, &patterns)
+                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| start_of(&queue.slots[slots[i]], &table.ranges, n, p, k));
+                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_wave_from_len(intervals, &patterns)
             };
             // A k-mer whose p-mer is not in the table counts as failing after p characters (it
             // may fail earlier, which only means that fewer windows are skipped).
@@ -1346,21 +1346,25 @@ struct ScratchSlot {
 }
 
 // The reads in flight of lookup_kmers_queued and their transitions.
-struct ScratchQueue<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize> {
+struct ScratchQueue<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> {
     sbwt: &'a SbwtIndex<SS>,
     reads: &'a [R],
-    k: usize,
+    k: usize, // The window length (k of the index; the k' of a search with k' < k, once added)
     p: usize,
     both_orientations: bool,
-    slots: [ScratchSlot; READS],
-    rc_bufs: [Vec<u8>; READS], // The reverse complement of the read of the slot (in the Rc phase)
+    slots: [ScratchSlot; SLOTS],
+    // The reverse complement of the read of each slot, written once when the slot starts its Rc
+    // phase (start_rc): the windows not found forward are then searched as windows of this
+    // sequence, read like the forward read (seq_win), instead of complementing every character
+    // on the fly. One buffer per slot, reused from read to read.
+    rc_bufs: [Vec<u8>; SLOTS],
     result: Vec<Vec<Option<usize>>>,
     next_read: usize,
     active: u64,
     waiting: u64,
 }
 
-impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize> ScratchQueue<'a, SS, R, READS> {
+impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> ScratchQueue<'a, SS, R, SLOTS> {
     // The sequence and window of the pending search of slot q: window w of the read, or for the
     // reverse complement of window w, window m - 1 - w of the read's reverse complement.
     #[inline]
@@ -1484,54 +1488,54 @@ impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize> ScratchQueue<'a, SS,
 // reverse complements of windows w..=w + k - l absent, to the right of w. A window found forward is
 // not searched in the other orientation, so the forward rank is reported if both are in the index.
 //
-// Many reads at once: up to READS reads are in flight, each with one search waiting, its prefix
-// lookup table entry prefetched when it was queued. The searches go out BATCH_SIZE at a time as
-// one mini batch (SbwtIndex::search_mini_batch_from_len), taken in turn from the slots not
-// searched in the previous mini batch, so that their table entries have had time to arrive. With
-// fewer than BATCH_SIZE reads left, the mini batch is padded with repeats of its first search, and
+// Many reads at once: up to SLOTS reads are in flight, each with one search waiting, its prefix
+// lookup table entry prefetched when it was queued. The searches go out WAVE at a time as
+// one wave (SbwtIndex::search_wave_from_len), taken in turn from the slots not
+// searched in the previous wave, so that their table entries have had time to arrive. With
+// fewer than WAVE reads left, the wave is padded with repeats of its first search, and
 // a single search is done alone. A lookup table longer than k is not used. Requires
-// BATCH_SIZE <= READS <= 64.
+// WAVE <= SLOTS <= 64.
 #[allow(non_snake_case)]
-pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize, const BATCH_SIZE: usize>(
+pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize, const WAVE: usize>(
     sbwt: &SbwtIndex<SS>,
     reads: &[R],
     both_orientations: bool,
 ) -> Vec<Vec<Option<usize>>> {
-    assert!(BATCH_SIZE <= READS && READS <= 64, "requires BATCH_SIZE <= READS <= 64");
+    assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     let (n, k) = (sbwt.n_sets(), sbwt.k());
     let table = sbwt.get_lookup_table();
     let p = if table.prefix_length <= k { table.prefix_length } else { 0 };
     let result: Vec<Vec<Option<usize>>> = reads.iter().map(|r| vec![None; (r.as_ref().len() + 1).saturating_sub(k)]).collect();
-    let mut queue = ScratchQueue::<SS, R, READS> {
+    let mut queue = ScratchQueue::<SS, R, SLOTS> {
         sbwt, reads, k, p, both_orientations,
-        slots: [ScratchSlot{r: 0, m: 0, phase: ScratchPhase::Forward, w: 0, table_idx: None}; READS],
+        slots: [ScratchSlot{r: 0, m: 0, phase: ScratchPhase::Forward, w: 0, table_idx: None}; SLOTS],
         rc_bufs: std::array::from_fn(|_| Vec::new()),
         result, next_read: 0, active: 0, waiting: 0,
     };
     // Starting interval of the pending search of slot q (from the table) and the rest of its k-mer.
-    fn start_of<'b, SS: SubsetSeq, R: AsRef<[u8]>, const READS: usize>(queue: &'b ScratchQueue<SS, R, READS>, q: usize, ranges: &[Range<usize>], n: usize) -> (Range<usize>, &'b [u8]) {
+    fn start_of<'b, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize>(queue: &'b ScratchQueue<SS, R, SLOTS>, q: usize, ranges: &[Range<usize>], n: usize) -> (Range<usize>, &'b [u8]) {
         let (p, k) = (queue.p, queue.k);
         let (seq, win) = queue.seq_win(q);
         let I = if p == 0 { 0..n } else { queue.slots[q].table_idx.map_or(0..0, |idx| ranges[idx].clone()) };
         (I, &seq[win + p..win + k])
     }
 
-    for q in 0..READS {
+    for q in 0..SLOTS {
         queue.load(q);
     }
-    let mut previous = 0_u64; // The slots of the previous mini batch
+    let mut previous = 0_u64; // The slots of the previous wave
     while queue.active != 0 {
         let mut candidates = queue.waiting & !previous;
-        if (candidates.count_ones() as usize) < BATCH_SIZE {
+        if (candidates.count_ones() as usize) < WAVE {
             candidates = queue.waiting;
         }
-        let count = (candidates.count_ones() as usize).min(BATCH_SIZE);
-        let mut slots = [0_usize; BATCH_SIZE];
+        let count = (candidates.count_ones() as usize).min(WAVE);
+        let mut slots = [0_usize; WAVE];
         for slot in slots.iter_mut().take(count) {
             *slot = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
         }
-        for i in count..BATCH_SIZE {
+        for i in count..WAVE {
             slots[i] = slots[0];
         }
         previous = 0;
@@ -1547,10 +1551,10 @@ pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const READS: us
             queue.handle(slots[0], result.map(|I| I.start).map_err(|c| p + c));
         } else {
             let results = {
-                let starts: [(Range<usize>, &[u8]); BATCH_SIZE] = std::array::from_fn(|i| start_of(&queue, slots[i], &table.ranges, n));
-                let patterns: [&[u8]; BATCH_SIZE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; BATCH_SIZE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_mini_batch_from_len(intervals, &patterns)
+                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| start_of(&queue, slots[i], &table.ranges, n));
+                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
+                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
+                sbwt.search_wave_from_len(intervals, &patterns)
             };
             // A k-mer whose p-mer is not in the table counts as failing after p characters (it
             // may fail earlier, which only means that fewer windows are skipped).
@@ -1658,7 +1662,7 @@ mod tests {
         for k in [5, 21, 31, 32] {
             let (matrix, _, sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
             check(&matrix, &sufgroups, &queries, "bit matrix");
-            // Batches of fewer reads than are in flight (32), fewer than a mini batch (16), and
+            // Query batches of fewer reads than slots (32), fewer than a wave (16), and
             // just over 32
             for n_reads in [1, 2, 15, 16, 31, 32, 33, 50] {
                 for start in [0, 2, 40] {
@@ -1748,7 +1752,7 @@ mod tests {
                 one.set_lookup_table(crate::PrefixLookupTable::new(&one, p));
                 let name = format!("one orientation, p = {}", p);
                 check(KmerLookupIndex::new(&one, &one_sufgroups), &queries, &name);
-                // Batches of fewer reads than are in flight (32), fewer than a mini batch (16), and
+                // Query batches of fewer reads than slots (32), fewer than a wave (16), and
                 // just over 32
                 for n_reads in [1, 2, 15, 16, 31, 32, 33, 50] {
                     for start in [0, 2, 40] {
@@ -1778,7 +1782,7 @@ mod tests {
     // reads of pieces in either orientation, random pieces, substitutions and an N; indexes with
     // reverse complements, with one orientation and with some sequences in both; several index
     // types, k (also above 64), prefix lookup table lengths (also longer than k), and numbers of
-    // reads (fewer than a mini batch, for the padded mini batches and the single searches).
+    // reads (fewer than a wave, for the padded waves and the single searches).
     #[test]
     fn lookup_kmers_matches_search() {
         use rand::{Rng, SeedableRng};

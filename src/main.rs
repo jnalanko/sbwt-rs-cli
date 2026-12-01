@@ -577,47 +577,41 @@ fn compute_sufgroups(index: &SbwtIndexVariant, indexfile: &std::path::Path, n_th
     sufgroups
 }
 
+// The query batches (sbwt::QueryBatch) of lookup and matching-statistics: provisional values, to be
+// set from benchmarks. QUERY_BATCH_BASES is about 10,000 reads of 200 bp, the earlier batch size.
+const QUERY_BATCH_BASES: usize = 2_000_000;
+const QUERY_PIECE_LEN: usize = 100_000;
+const QUERY_MIN_TAIL: usize = 10_000;
+
 // lookup_query with a batched search (KmerLookupIndex::streaming_search with the suffix group marks,
-// or SbwtIndex::lookup_kmers without them): the reads are read and searched in batches of
-// LOOKUP_BATCH_READS, with the same output.
+// or SbwtIndex::lookup_kmers without them): the reads are read in query batches of at least
+// QUERY_BATCH_BASES bases, long reads cut into pieces (sbwt::QueryBatch), with the same output.
 // If both_orientations, a k-mer is looked up in both orientations.
 fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool, both_orientations: bool) {
-    const LOOKUP_BATCH_READS: usize = 10_000;
     log::info!("k = {}, precalc length = {}, # kmers = {}, # sbwt sets = {}", sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
     match sufgroups {
-        Some(_) => log::info!("Searching with the suffix group marks, in batches of {} reads", LOOKUP_BATCH_READS),
-        None => log::info!("Searching each k-mer from scratch, in batches of {} reads", LOOKUP_BATCH_READS),
+        Some(_) => log::info!("Searching with the suffix group marks, in query batches of {} bases", QUERY_BATCH_BASES),
+        None => log::info!("Searching each k-mer from scratch, in query batches of {} bases", QUERY_BATCH_BASES),
     }
 
     let index = sufgroups.map(|sufgroups| {
         let index = KmerLookupIndex::new(sbwt, sufgroups);
         if both_orientations { index.both_orientations() } else { index }
     });
-    let mut query_reader = DynamicFastXReader::from_file(&queryfile).unwrap();
+    let mut query_reader = sbwt::FastXReader::new(queryfile).unwrap();
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
 
     let start_time = std::time::Instant::now();
     let mut n_query_kmers = 0_usize;
     let mut n_found = 0_usize;
-    let mut batch = Vec::<Vec<u8>>::with_capacity(LOOKUP_BATCH_READS);
-    let mut done = false;
-    while !done {
-        batch.clear();
-        while batch.len() < LOOKUP_BATCH_READS {
-            match query_reader.read_next().unwrap() {
-                Some(rec) => batch.push(rec.seq.to_vec()),
-                None => {
-                    done = true;
-                    break;
-                }
-            }
-        }
-        let queries: Vec<&[u8]> = batch.iter().map(|seq| seq.as_slice()).collect();
-        let results = match &index {
-            Some(index) => index.streaming_search(&queries),
-            None => sbwt.lookup_kmers(&queries, both_orientations),
-        };
+    let mut batch = sbwt::QueryBatch::new();
+    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
+        let pieces = batch.pieces();
+        let results = batch.kmer_results_to_reads(match &index {
+            Some(index) => index.streaming_search(&pieces),
+            None => sbwt.lookup_kmers(&pieces, both_orientations),
+        });
         for colex_ranks in results {
             n_query_kmers += colex_ranks.len();
             n_found += colex_ranks.iter().fold(0_usize, |count, r| count + r.is_some() as usize);
@@ -852,11 +846,11 @@ enum MsSupport {
     Sufgroups(Sufgroups),
 }
 
-// The reads are read and searched in batches of MS_BATCH_READS (the batched search of
-// MatchingStatisticsIndex or MatchingStatisticsBvIndex), with the same output as one read at a time.
+// The reads are read in query batches of at least QUERY_BATCH_BASES bases, long reads cut into pieces
+// (sbwt::QueryBatch), and searched with the batched search of MatchingStatisticsIndex or
+// MatchingStatisticsBvIndex, with the same output as one read at a time.
 fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, support: &MsSupport, queryfile: &std::path::Path, outfile: Option<&std::path::Path>) {
-    const MS_BATCH_READS: usize = 10_000;
-    let mut query_reader = DynamicFastXReader::from_file(&queryfile).unwrap();
+    let mut query_reader = sbwt::FastXReader::new(queryfile).unwrap();
     let mut out = outfile.map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     let mut stdout = stdout();
 
@@ -865,26 +859,16 @@ fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, support: &MsSupport,
     let mut number_ascii_buffer = [0u8; 32]; // Enough space for the ascii representation of a 64-bit integer
     let mut elapsed_without_io = std::time::Duration::from_nanos(0);
     let start_time = std::time::Instant::now();
-    let mut reads = Vec::<Vec<u8>>::with_capacity(MS_BATCH_READS);
-    loop {
-        reads.clear();
-        while reads.len() < MS_BATCH_READS {
-            match query_reader.read_next().unwrap() {
-                Some(rec) => reads.push(rec.seq.to_vec()),
-                None => break,
-            }
-        }
-        if reads.is_empty() {
-            break;
-        }
-        let queries: Vec<&[u8]> = reads.iter().map(|r| r.as_slice()).collect();
-        total_query_length += queries.iter().map(|q| q.len()).sum::<usize>();
+    let mut batch = sbwt::QueryBatch::new();
+    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
+        let pieces = batch.pieces();
+        total_query_length += batch.n_bases();
         let ms_start_time = std::time::Instant::now();
 
-        let batch_ms = match support {
-            MsSupport::Lcs(lcs) => MatchingStatisticsIndex::new(sbwt, lcs).matching_statistics_batched(&queries),
-            MsSupport::Sufgroups(sufgroups) => MatchingStatisticsBvIndex::new(sbwt, sufgroups).matching_statistics_batched(&queries),
-        };
+        let batch_ms = batch.position_results_to_reads(match support {
+            MsSupport::Lcs(lcs) => MatchingStatisticsIndex::new(sbwt, lcs).matching_statistics_batched(&pieces),
+            MsSupport::Sufgroups(sufgroups) => MatchingStatisticsBvIndex::new(sbwt, sufgroups).matching_statistics_batched(&pieces),
+        });
 
         let ms_end_time = std::time::Instant::now();
         elapsed_without_io += ms_end_time - ms_start_time;

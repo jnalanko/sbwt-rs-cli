@@ -127,8 +127,8 @@ mod tests {
     }
 
     /// The RevCompProperty of the result of a set operation: Closed when both inputs are Closed (of a
-    /// filter: never); Disjoint for an intersection with a Disjoint input, a difference or filter of a
-    /// Disjoint index1 (never for a union); otherwise Unknown.
+    /// filter: never); Disjoint for a filter of a Disjoint index; otherwise Unknown. The operations on
+    /// two indexes do not support Disjoint inputs (see disjoint_inputs_not_supported_yet).
     #[test]
     fn rev_comp_property_of_results() {
         use crate::RevCompProperty::*;
@@ -147,21 +147,44 @@ mod tests {
             assert_eq!(index.rev_comp_property(), p);
             index
         };
-        let all = [Unknown, Closed, Disjoint];
+        let all = [Unknown, Closed];
         for p1 in all {
             for p2 in all {
                 let (a, b) = (build(&seq1, p1), build(&seq2, p2));
                 let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
-                let union = if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
-                let intersection = if p1 == Disjoint || p2 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
-                let diff = if p1 == Disjoint { Disjoint } else if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
-                assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), union, "{:?} {:?}", p1, p2);
-                assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), union);
-                assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), intersection, "{:?} {:?}", p1, p2);
-                assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), diff, "{:?} {:?}", p1, p2);
-                let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
-                assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().rev_comp_property(), if p1 == Disjoint { Disjoint } else { Unknown });
+                let expected = if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
+                assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), expected, "{:?} {:?}", p1, p2);
+                assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), expected);
+                assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), expected, "{:?} {:?}", p1, p2);
+                assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), expected, "{:?} {:?}", p1, p2);
             }
+        }
+        for p in [Unknown, Closed, Disjoint] {
+            let a = build(&seq1, p);
+            let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
+            assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().rev_comp_property(), if p == Disjoint { Disjoint } else { Unknown });
+        }
+    }
+
+    // The set operations on two indexes panic if either is one-orientation (Disjoint), already when
+    // the merge interleaving is computed.
+    #[test]
+    fn disjoint_inputs_not_supported_yet() {
+        use crate::RevCompProperty::*;
+        let k = 21;
+        let seq1 = crate::util::gen_random_dna_string(300, 41);
+        let seq2 = crate::util::gen_random_dna_string(300, 42);
+        let build = |seq: &[u8], one_orientation: bool| {
+            let input = [seq];
+            let b = BitPackedKmerSortingMem::new_from_slices(&input, k);
+            if one_orientation { b.one_orientation(true).run().0 } else { b.add_rev_comp(true).run().0 }
+        };
+        for (d1, d2) in [(true, false), (false, true), (true, true)] {
+            let (a, b) = (build(&seq1, d1), build(&seq2, d2));
+            assert_eq!(a.rev_comp_property() == Disjoint, d1);
+            let result = std::panic::catch_unwind(|| MergeInterleaving::new(&a, &b, false, 2));
+            let message = result.err().map(|e| e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default());
+            assert!(message.is_some_and(|m| m.contains("not supported yet")), "{} {}", d1, d2);
         }
     }
 

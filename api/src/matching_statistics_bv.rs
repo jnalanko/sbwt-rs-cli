@@ -10,7 +10,7 @@ use crate::util::ACGT_TO_0123;
 
 /// Number of queries searched together in lockstep by
 /// [MatchingStatisticsBvIndex::matching_statistics_batched_with].
-const MS_BV_BATCH: usize = 32;
+const MS_BV_SLOTS: usize = 32;
 
 /// Computes matching statistics with the (k-1)-suffix group marks of the SBWT ([Sufgroups])
 /// instead of an LCS array: the same values as [crate::MatchingStatisticsIndex] with the LCS
@@ -30,7 +30,7 @@ const MS_BV_BATCH: usize = 32;
 /// the marks. Otherwise the search restarts at the next start, from the prefix lookup table of
 /// the index when no position within its first p characters still needs a result.
 ///
-/// The queries are searched in batches, 32 at a time in lockstep, with prefetching
+/// The queries are searched 32 at a time in lockstep (one per slot), with prefetching
 /// ([MatchingStatisticsBvIndex::matching_statistics_batched_with]): give it many queries at once.
 /// Searching both orientations of a one-orientation index is not supported yet.
 /// The Copy trait is implemented because this struct contains only references to components of the
@@ -118,31 +118,31 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// yet).
     pub fn matching_statistics_batched_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
         assert!(!self.canonical, "matching statistics in both orientations with the suffix group marks are not supported yet");
-        for (b, batch) in queries.chunks(MS_BV_BATCH).enumerate() {
-            let base = b * MS_BV_BATCH;
-            self.batched_core(batch, |q, e, d, interval| on_result(base + q, e, d, interval));
+        for (b, group) in queries.chunks(MS_BV_SLOTS).enumerate() {
+            let base = b * MS_BV_SLOTS;
+            self.batched_core(group, |q, e, d, interval| on_result(base + q, e, d, interval));
         }
     }
 
-    // The search of matching_statistics_batched_with on one batch of at most MS_BV_BATCH queries.
+    // The search of matching_statistics_batched_with on at most MS_BV_SLOTS queries, one per slot.
     #[allow(non_snake_case)]
     fn batched_core(&self, reads: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
         const CONTINUE: u8 = 0;
         const RESTART: u8 = 1;
         const SEARCH: u8 = 2;
         const GROUP: u8 = 3;
-        debug_assert!(reads.len() <= MS_BV_BATCH && MS_BV_BATCH <= 64, "the batch is tracked with 64-bit masks");
+        debug_assert!(reads.len() <= MS_BV_SLOTS && MS_BV_SLOTS <= 64, "the slots are tracked with 64-bit masks");
         let (sbwt, marks, n, k) = (self.sbwt, self.sufgroups, self.n, self.k);
         let table = sbwt.get_lookup_table();
         let p = table.prefix_length;
         let extend = |I: &Range<usize>, c: usize| sbwt.lf_step_interval(I, c);
 
-        let mut start = [0_usize; MS_BV_BATCH]; // Current start position s
-        let mut e_next = [0_usize; MS_BV_BATCH]; // Next end position to report
-        let mut step = [RESTART; MS_BV_BATCH]; // Next step
-        let mut len = [0_usize; MS_BV_BATCH]; // Current match length (SEARCH)
-        let mut intervals: [Range<usize>; MS_BV_BATCH] = std::array::from_fn(|_| 0..n); // Current interval (SEARCH)
-        let mut prev_kmer = [0_usize; MS_BV_BATCH]; // Colex rank of the k-mer at s - 1 (CONTINUE, GROUP)
+        let mut start = [0_usize; MS_BV_SLOTS]; // Current start position s
+        let mut e_next = [0_usize; MS_BV_SLOTS]; // Next end position to report
+        let mut step = [RESTART; MS_BV_SLOTS]; // Next step
+        let mut len = [0_usize; MS_BV_SLOTS]; // Current match length (SEARCH)
+        let mut intervals: [Range<usize>; MS_BV_SLOTS] = std::array::from_fn(|_| 0..n); // Current interval (SEARCH)
+        let mut prev_kmer = [0_usize; MS_BV_SLOTS]; // Colex rank of the k-mer at s - 1 (CONTINUE, GROUP)
 
         // Whether the restart at s may start from the prefix lookup table.
         let use_table = |q: usize, s: usize, e_next: usize| p > 0 && s + p <= reads[q].len() && s + p - 1 <= e_next;
@@ -303,7 +303,7 @@ mod tests {
     // The matching statistics with the suffix group marks equal those with the LCS array, for
     // every query: indexes with and without reverse complements, of two subset sequence types,
     // several k (also k <= p, the length of the prefix lookup table); query counts around the
-    // batch size; mosaic queries of indexed pieces (some substituted, some reverse-complemented)
+    // number of slots; mosaic queries of indexed pieces (some substituted, some reverse-complemented)
     // and random pieces, with N, empty queries and queries shorter than k.
     #[test]
     fn matching_statistics_with_marks_match_lcs() {
