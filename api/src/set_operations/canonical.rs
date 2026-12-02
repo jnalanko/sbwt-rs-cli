@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use bitvec::prelude::*;
 
-use super::{filter, merge, MergeInterleaving};
+use super::{filter, merge, merge_with_removed_positions, result_k_minus_1_marks, MergeInterleaving};
 use super::intersect_difference::MissingSelectSupport;
-use crate::{RevCompProperty, SbwtIndex, SubsetSeq};
+use crate::{KmerLookupIndex, RevCompProperty, SbwtIndex, SubsetSeq, Sufgroups};
 
 type BitVec = bitvec::vec::BitVec<u64, Lsb0>;
 
@@ -22,9 +22,16 @@ type BitVec = bitvec::vec::BitVec<u64, Lsb0>;
 /// Walks the k-mers of `index` with `n_threads` threads ([SbwtIndex::visit_kmer_pieces_par]); each
 /// thread looks up its pieces of the walk in `other` in batches ([SbwtIndex::lookup_kmers] in both
 /// orientations).
-pub fn found_in_either_orientation<SS1: SubsetSeq + Sync, SS2: SubsetSeq + Sync>(index: &SbwtIndex<SS1>, other: &SbwtIndex<SS2>, n_threads: usize) -> (BitVec, usize) {
+///
+/// With the suffix-group bit vector of `other` (`other_sufgroups`), the pieces are looked up with
+/// [KmerLookupIndex::streaming_search] in both orientations instead, which finds the next k-mer of
+/// a piece after a k-mer found with one extension: faster when most k-mers are found, where a
+/// search without it is a full search per k-mer. Panics if `other_sufgroups` does not belong to
+/// `other`.
+pub fn found_in_either_orientation<SS1: SubsetSeq + Sync, SS2: SubsetSeq + Sync>(index: &SbwtIndex<SS1>, other: &SbwtIndex<SS2>, other_sufgroups: Option<&Sufgroups>, n_threads: usize) -> (BitVec, usize) {
     use std::sync::atomic::{AtomicU64, Ordering};
     assert_eq!(index.k(), other.k(), "the indexes have different k");
+    let lookup = other_sufgroups.map(|sufgroups| KmerLookupIndex::new(other, sufgroups).both_orientations());
     const FLUSH_CHARS: usize = 1 << 20;
     let found: Vec<AtomicU64> = (0..index.n_sets().div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     // A thread's pieces, not looked up yet: their characters, the end of each, the set of each window
@@ -37,7 +44,10 @@ pub fn found_in_either_orientation<SS1: SubsetSeq + Sync, SS2: SubsetSeq + Sync>
             queries.push(&p.concat[begin..end]);
             begin = end;
         }
-        let results = other.lookup_kmers(&queries, true);
+        let results = match &lookup {
+            Some(lookup) => lookup.streaming_search(&queries),
+            None => other.lookup_kmers(&queries, true),
+        };
         for (v, r) in p.sets.iter().zip(results.iter().flatten()) {
             if r.is_some() {
                 found[v / 64].fetch_or(1 << (v % 64), Ordering::Relaxed);
@@ -67,15 +77,17 @@ pub fn found_in_either_orientation<SS1: SubsetSeq + Sync, SS2: SubsetSeq + Sync>
 /// The k-mers of `index1` that are in `index2` in either orientation, as an index: [filter] of
 /// `index1`, so the result keeps the orientations of `index1` (Disjoint if `index1` is). `index1`
 /// needs select support; `group_starts` as for [filter] (e.g. the suffix-group bit vector of
-/// `index1`), computed if None.
+/// `index1`), computed if None. `index2_sufgroups`, the suffix-group bit vector of `index2`, speeds
+/// up the lookups ([found_in_either_orientation]).
 pub fn canonical_intersect<SS1: SubsetSeq + Send + Sync + Clone, SS2: SubsetSeq + Sync>(
     index1: Arc<SbwtIndex<SS1>>,
     index2: &SbwtIndex<SS2>,
+    index2_sufgroups: Option<&Sufgroups>,
     group_starts: Option<BitVec>,
     new_prefix_lookup_table_length: usize,
     n_threads: usize,
 ) -> Result<SbwtIndex<SS1>, MissingSelectSupport> {
-    let (found, _) = found_in_either_orientation(&index1, index2, n_threads);
+    let (found, _) = found_in_either_orientation(&index1, index2, index2_sufgroups, n_threads);
     filter(index1, found, group_starts, new_prefix_lookup_table_length, false, n_threads)
 }
 
@@ -84,11 +96,12 @@ pub fn canonical_intersect<SS1: SubsetSeq + Send + Sync + Clone, SS2: SubsetSeq 
 pub fn canonical_difference<SS1: SubsetSeq + Send + Sync + Clone, SS2: SubsetSeq + Sync>(
     index1: Arc<SbwtIndex<SS1>>,
     index2: &SbwtIndex<SS2>,
+    index2_sufgroups: Option<&Sufgroups>,
     group_starts: Option<BitVec>,
     new_prefix_lookup_table_length: usize,
     n_threads: usize,
 ) -> Result<SbwtIndex<SS1>, MissingSelectSupport> {
-    let (found, _) = found_in_either_orientation(&index1, index2, n_threads);
+    let (found, _) = found_in_either_orientation(&index1, index2, index2_sufgroups, n_threads);
     // The bits of the dummy sets are ignored by filter
     filter(index1, !found, group_starts, new_prefix_lookup_table_length, false, n_threads)
 }
@@ -98,25 +111,35 @@ pub fn canonical_difference<SS1: SubsetSeq + Send + Sync + Clone, SS2: SubsetSeq
 /// smaller one that are not in the larger one in either orientation, each in the orientation of
 /// its index. The k-mers of the smaller index are looked up in the larger one
 /// ([found_in_either_orientation]); those found are removed from it with [filter], and the rest
-/// is merged with the larger index ([merge]). If all are found, the result is the larger index.
-/// The result is Disjoint.
+/// is merged with the larger index ([merge]). If all are found, the result is the larger index;
+/// if none is, the smaller index is merged as it is, without [filter]. The result is Disjoint.
+/// `sufgroups1` and `sufgroups2` are the suffix-group bit vectors of `index1` and `index2`, if
+/// known: that of the larger index speeds up the lookups ([found_in_either_orientation]).
 ///
-/// Panics if an input is not Disjoint. The smaller index needs select support (for [filter]).
+/// Panics if an input is not Disjoint. The smaller index needs select support (for [filter]),
+/// unless all or none of its k-mers are found.
 pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
     index1: Arc<SbwtIndex<SS>>,
     index2: Arc<SbwtIndex<SS>>,
+    sufgroups1: Option<&Sufgroups>,
+    sufgroups2: Option<&Sufgroups>,
     new_prefix_lookup_table_length: usize,
     n_threads: usize,
 ) -> Result<SbwtIndex<SS>, MissingSelectSupport> {
     assert!(index1.rev_comp_property() == RevCompProperty::Disjoint && index2.rev_comp_property() == RevCompProperty::Disjoint,
         "the union in both orientations needs one-orientation (Disjoint) indexes");
-    let (larger, smaller) = if index2.n_kmers() > index1.n_kmers() { (index2, index1) } else { (index1, index2) };
-    let (found, n_found) = found_in_either_orientation(&smaller, &larger, n_threads);
+    let (larger, smaller, larger_sufgroups) = if index2.n_kmers() > index1.n_kmers() { (index2, index1, sufgroups2) } else { (index1, index2, sufgroups1) };
+    let (found, n_found) = found_in_either_orientation(&smaller, &larger, larger_sufgroups, n_threads);
     if n_found == smaller.n_kmers() {
         drop(smaller);
         return Ok(Arc::try_unwrap(larger).unwrap_or_else(|arc| (*arc).clone()));
     }
-    let rest = Arc::new(filter(smaller, !found, None, new_prefix_lookup_table_length, false, n_threads)?);
+    let rest = if n_found == 0 {
+        drop(found);
+        smaller
+    } else {
+        Arc::new(filter(smaller, !found, None, new_prefix_lookup_table_length, false, n_threads)?)
+    };
     // No k-mer of rest is in larger in either orientation: the merge compares strings correctly
     let interleaving = Arc::new(MergeInterleaving::new_unchecked(&larger, &rest, false, n_threads));
     let mut union = merge(larger, rest, interleaving, new_prefix_lookup_table_length, n_threads);
@@ -129,10 +152,12 @@ pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
 /// and the other in the other is then in both orientations), and then one orientation of every
 /// k-mer kept with [crate::RemoveRevComp] (the unitigs of the merged index, one k-mer of every
 /// pair, new orientations, a new index), with `n_threads`, `mem_gb` and `temp_dir` as there. The
-/// result is Disjoint, in orientations chosen anew (not those of the inputs).
+/// result is Disjoint, in orientations chosen anew (not those of the inputs). The suffix-group
+/// bit vector of the merged index, which RemoveRevComp needs, is taken from the merge
+/// ([result_k_minus_1_marks]) instead of computed from the merged index.
 ///
 /// Panics if an input is not Disjoint.
-pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync>(
+pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync + 'static>(
     index1: Arc<SbwtIndex<SS>>,
     index2: Arc<SbwtIndex<SS>>,
     new_prefix_lookup_table_length: usize,
@@ -143,8 +168,11 @@ pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync>(
     assert!(index1.rev_comp_property() == RevCompProperty::Disjoint && index2.rev_comp_property() == RevCompProperty::Disjoint,
         "the union in both orientations needs one-orientation (Disjoint) indexes");
     let interleaving = Arc::new(MergeInterleaving::new_unchecked(&index1, &index2, false, n_threads));
-    let merged = merge(index1, index2, interleaving, new_prefix_lookup_table_length, n_threads);
-    crate::RemoveRevComp::new(merged).n_threads(n_threads).mem_gb(mem_gb).temp_dir(temp_dir).run().index
+    let is_leader = interleaving.is_leader.clone(); // 1 bit per position; the merge frees the rest
+    let (merged, removed) = merge_with_removed_positions(index1, index2, interleaving, new_prefix_lookup_table_length, n_threads);
+    let sufgroups = Sufgroups::new(result_k_minus_1_marks(&is_leader, Some(&removed), n_threads));
+    drop((is_leader, removed));
+    crate::RemoveRevComp::new(merged).sufgroups(sufgroups).n_threads(n_threads).mem_gb(mem_gb).temp_dir(temp_dir).run().index
 }
 
 #[cfg(test)]
@@ -189,13 +217,18 @@ mod tests {
         let in_b: Vec<Vec<u8>> = a_kmers.iter().filter(|x| b_canonical.contains(&canonical(x))).cloned().collect();
         let not_in_b: Vec<Vec<u8>> = a_kmers.iter().filter(|x| !b_canonical.contains(&canonical(x))).cloned().collect();
         assert!(!in_b.is_empty() && !not_in_b.is_empty());
-        let (found, n_found) = found_in_either_orientation(&a, &b, 2);
+        let (found, n_found) = found_in_either_orientation(&a, &b, None, 2);
         assert_eq!(n_found, in_b.len());
         assert_eq!(found.count_ones(), in_b.len());
+        // The same with the suffix-group bit vector of B
+        let b_sufgroups = Sufgroups::from_sbwt(&b, 2, false);
+        assert_eq!(found_in_either_orientation(&a, &b, Some(&b_sufgroups), 2), (found.clone(), n_found));
 
         for (result, expected) in [
-            (canonical_intersect(Arc::new(a.clone()), &b, None, 4, 2).unwrap(), in_b),
-            (canonical_difference(Arc::new(a.clone()), &b, None, 4, 2).unwrap(), not_in_b),
+            (canonical_intersect(Arc::new(a.clone()), &b, None, None, 4, 2).unwrap(), in_b.clone()),
+            (canonical_difference(Arc::new(a.clone()), &b, None, None, 4, 2).unwrap(), not_in_b.clone()),
+            (canonical_intersect(Arc::new(a.clone()), &b, Some(&b_sufgroups), None, 4, 2).unwrap(), in_b),
+            (canonical_difference(Arc::new(a.clone()), &b, Some(&b_sufgroups), None, 4, 2).unwrap(), not_in_b),
         ] {
             assert_eq!(result.rev_comp_property(), RevCompProperty::Disjoint);
             let mut got = kmers_of(&result);
@@ -231,8 +264,9 @@ mod tests {
         let mut expected = kmers_of(&a);
         expected.extend(kmers_of(&b).into_iter().filter(|x| !a_canonical.contains(&canonical(x))));
         expected.sort();
-        for (x, y) in [(&a, &b), (&b, &a)] {
-            let union = canonical_union_filter(Arc::new(x.clone()), Arc::new(y.clone()), 4, 2).unwrap();
+        let (a_sufgroups, b_sufgroups) = (Sufgroups::from_sbwt(&a, 2, false), Sufgroups::from_sbwt(&b, 2, false));
+        for (x, y, sx, sy) in [(&a, &b, None, None), (&b, &a, None, None), (&a, &b, Some(&a_sufgroups), Some(&b_sufgroups)), (&b, &a, Some(&b_sufgroups), Some(&a_sufgroups))] {
+            let union = canonical_union_filter(Arc::new(x.clone()), Arc::new(y.clone()), sx, sy, 4, 2).unwrap();
             assert_eq!(union.rev_comp_property(), RevCompProperty::Disjoint);
             assert!(union.check_one_orientation(2).is_ok());
             let mut got = kmers_of(&union);
@@ -257,7 +291,20 @@ mod tests {
         let mut sub_seqs = vec![seqs[1][50..250].to_vec()];
         crate::reverse_complement_in_place(&mut sub_seqs[0]);
         let sub = build(&sub_seqs);
-        let union = canonical_union_filter(Arc::new(a.clone()), Arc::new(sub), 4, 2).unwrap();
+        let union = canonical_union_filter(Arc::new(a.clone()), Arc::new(sub), None, None, 4, 2).unwrap();
         assert_eq!(union.sbwt, a.sbwt);
+        // B disjoint from A (no k-mer found): merged without the filter, the k-mers of both
+        let other_seqs = vec![seqs[5].clone()];
+        let other = build(&other_seqs);
+        let mut expected = kmers_of(&a);
+        expected.extend(kmers_of(&other));
+        expected.sort();
+        let union = canonical_union_filter(Arc::new(a.clone()), Arc::new(other), None, None, 4, 2).unwrap();
+        assert_eq!(union.rev_comp_property(), RevCompProperty::Disjoint);
+        let mut got = kmers_of(&union);
+        got.sort();
+        assert_eq!(got, expected);
+        let (scratch, _) = BitPackedKmerSortingMem::new_from_vecs(&expected, k).run();
+        assert_eq!(union.sbwt, scratch.sbwt);
     }
 }

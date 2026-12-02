@@ -132,7 +132,7 @@ pub fn find_first_starting_with<const B: usize>(
 // This means that the peak memory is high, but we have the k-mers in memory anyway, so it's not so bad
 // TODO: compute the compressed LCS directly. 
 // Returns the LCS array only if `build_lcs`, and also the (k-1)-suffix group marks if
-// `build_sufgroups`, from the same pass: mark i is set iff lcs[i] < k-1.
+// `build_sufgroups`, from the same pass: suffix group mark i is set iff lcs[i] < k-1.
 pub fn build_lcs_and_sufgroups<const B: usize>(
     kmers: &[LongKmer<B>],
     dummies: &KmersWithLengths<B>,
@@ -183,7 +183,7 @@ pub fn build_lcs_and_sufgroups<const B: usize>(
     });
 
     let sufgroups = build_sufgroups.then(|| {
-        // Mark 0, then the marks of k-mers 1..n
+        // Suffix group mark 0, then the suffix group marks of k-mers 1..n
         let mut first = bitvec::vec::BitVec::<u64, Lsb0>::new();
         first.push(true); // Node 0 (the root dummy) starts the first suffix group
         crate::util::to_usize_words(crate::util::parallel_bitvec_concat(std::iter::once(first).chain(marks_pieces).collect()))

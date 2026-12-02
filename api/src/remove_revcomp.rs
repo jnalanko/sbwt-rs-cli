@@ -11,7 +11,8 @@ use crate::{BitPackedKmerSortingDisk, FastXReader, LcsArray, OrientationSelectio
 /// Builds a one-orientation index from an existing index: half the k-mers of an index built with
 /// reverse complements; a k-mer whose reverse complement is not in the index is kept. Steps:
 /// 1. the unitigs of the index, to a temporary file in `temp_dir` (with the suffix-group bit vector
-///    of the index, given with [RemoveRevComp::sufgroups] or computed);
+///    of the index, given with [RemoveRevComp::sufgroups] or computed); the unitigs of
+///    [Dbg::iter_unitigs_with_callback], their text built in parallel;
 /// 2. one k-mer of every pair, in maximal runs per unitig, to a second temporary file
 ///    ([crate::select_one_orientation]);
 /// 3. the orientations of the kept sequences, so that neighbouring ones link up
@@ -19,14 +20,22 @@ use crate::{BitPackedKmerSortingDisk, FastXReader, LcsArray, OrientationSelectio
 ///    orientations ([BitPackedKmerSortingDisk] with `one_orientation`), of the same subset sequence
 ///    type, k and prefix lookup table length as the input.
 ///
+/// The new index can be built in another subset sequence type with [RemoveRevComp::subset_seq],
+/// without building it in the type of the input first.
+///
 /// If no k-mer of the index has its reverse complement in it, nothing is removed and nothing is
 /// built: the result is the input index, marked Disjoint, with select support (the unitig export
-/// needs it: built if the input had none, and kept). The temporary files are removed.
+/// needs it: built if the input had none, and kept). The temporary files are removed. With
+/// another output type ([RemoveRevComp::subset_seq]), the input is converted to it from its rows
+/// (with select support).
+///
+/// An input index already marked Disjoint is trusted and returned at once, as it is: nothing is
+/// exported or checked, and the statistics are all zero ([RemoveRevCompStats::rebuilt] false).
 ///
 /// ```ignore
 /// let result = sbwt::RemoveRevComp::new(index).sufgroups(bv).n_threads(16).mem_gb(32).temp_dir("tmp").run();
 /// ```
-pub struct RemoveRevComp<SS: SubsetSeq> {
+pub struct RemoveRevComp<SS: SubsetSeq, T: SubsetSeq = SS> {
     index: SbwtIndex<SS>,
     sufgroups: Option<Sufgroups>,
     n_threads: usize,
@@ -34,6 +43,7 @@ pub struct RemoveRevComp<SS: SubsetSeq> {
     temp_dir: PathBuf,
     build_lcs: bool,
     build_sufgroups: bool,
+    output_type: std::marker::PhantomData<T>,
 }
 
 /// What [RemoveRevComp::run] did, with the time of each step in seconds.
@@ -69,11 +79,20 @@ impl Drop for TempPath {
     }
 }
 
-impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
+impl<SS: SubsetSeq + Send + Sync + 'static> RemoveRevComp<SS> {
     /// Settings as in [BitPackedKmerSortingDisk::new]: 4 threads, 8 GB for the construction,
-    /// temporary files in the current directory; no LCS array or suffix-group bit vector built.
+    /// temporary files in the current directory; no LCS array or suffix-group bit vector built;
+    /// the output in the subset sequence type of the input.
     pub fn new(index: SbwtIndex<SS>) -> Self {
-        Self { index, sufgroups: None, n_threads: 4, mem_gb: 8, temp_dir: PathBuf::from("."), build_lcs: false, build_sufgroups: false }
+        Self { index, sufgroups: None, n_threads: 4, mem_gb: 8, temp_dir: PathBuf::from("."), build_lcs: false, build_sufgroups: false, output_type: std::marker::PhantomData }
+    }
+}
+
+impl<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static> RemoveRevComp<SS, T> {
+    /// The subset sequence type `T2` of the output index, as [BitPackedKmerSortingDisk::subset_seq].
+    pub fn subset_seq<T2: SubsetSeq + Send + Sync + 'static>(self) -> RemoveRevComp<SS, T2> {
+        let Self { index, sufgroups, n_threads, mem_gb, temp_dir, build_lcs, build_sufgroups, output_type: _ } = self;
+        RemoveRevComp { index, sufgroups, n_threads, mem_gb, temp_dir, build_lcs, build_sufgroups, output_type: std::marker::PhantomData }
     }
 
     /// The suffix-group bit vector of the input index (e.g. loaded from its `.sufgroups` file, or
@@ -114,10 +133,15 @@ impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
         self
     }
 
-    pub fn run(self) -> RemoveRevCompResult<SS> {
-        let Self { mut index, sufgroups, n_threads, mem_gb, temp_dir, build_lcs, build_sufgroups } = self;
+    pub fn run(self) -> RemoveRevCompResult<T> {
+        let Self { mut index, sufgroups, n_threads, mem_gb, temp_dir, build_lcs, build_sufgroups, output_type: _ } = self;
         let (k, precalc_length, n_kmers_in) = (index.k(), index.get_lookup_table().prefix_length, index.n_kmers());
         let tag = format!("{}-{:p}", std::process::id(), &index as *const _);
+        if index.rev_comp_property() == RevCompProperty::Disjoint {
+            log::info!("The index is marked as a one-orientation index (Disjoint): nothing to remove");
+            let stats = RemoveRevCompStats { selection: OrientationSelectionStats::default(), rebuilt: false, n_reversed: 0, t_export: 0.0, t_select: 0.0, t_reorient: 0.0, t_build: 0.0 };
+            return RemoveRevCompResult { index: into_type(index), lcs: None, sufgroups: None, stats };
+        }
 
         // 1. The unitigs, with the suffix-group bit vector of the index
         let t = std::time::Instant::now();
@@ -136,7 +160,7 @@ impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
             };
             log::info!("Exporting the unitigs to {}", unitigs_path.0.display());
             let mut out = std::io::BufWriter::new(std::fs::File::create(&unitigs_path.0).unwrap());
-            dbg.parallel_export_unitigs(&mut out, n_threads);
+            export_unitigs(&dbg, &mut out, n_threads);
             out.flush().unwrap();
             Sufgroups::new(dbg.into_marks().0)
         };
@@ -163,7 +187,7 @@ impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
             log::info!("No k-mer has its reverse complement in the index: nothing to remove");
             index.set_rev_comp_property(RevCompProperty::Disjoint);
             let stats = RemoveRevCompStats { selection, rebuilt: false, n_reversed: 0, t_export, t_select, t_reorient: 0.0, t_build: 0.0 };
-            return RemoveRevCompResult { index, lcs: None, sufgroups: None, stats };
+            return RemoveRevCompResult { index: into_type(index), lcs: None, sufgroups: None, stats };
         }
         drop(index); // The input index is not needed any more
 
@@ -176,7 +200,7 @@ impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
         let t = std::time::Instant::now();
         log::info!("Building the one-orientation index ({} of {} sequences reverse complemented)", n_reversed, orientations.len());
         let reader = SeqStreamWithOrientations::new(FastXReader::new(&kept_path.0).unwrap(), orientations);
-        let builder = BitPackedKmerSortingDisk::new(reader, k).subset_seq::<SS>().mem_gb(mem_gb).temp_dir(&temp_dir)
+        let builder = BitPackedKmerSortingDisk::new(reader, k).subset_seq::<T>().mem_gb(mem_gb).temp_dir(&temp_dir)
             .n_threads(n_threads).one_orientation(true).build_lcs(build_lcs).precalc_length(precalc_length);
         let (index, lcs, sufgroups) = if build_sufgroups {
             let (index, lcs, sufgroups) = builder.run_with_sufgroups();
@@ -197,13 +221,70 @@ impl<SS: SubsetSeq + Send + Sync> RemoveRevComp<SS> {
     }
 }
 
+// The unitigs of `dbg` in FASTA (each sequence on one line, the header ">u"), in the order in which
+// Dbg::iter_unitigs_with_callback finds them. As Dbg::parallel_export_unitigs, but every thread
+// builds the text of its unitigs into its own buffer, and takes the lock of `out` only to write a
+// full buffer (EXPORT_BUFFER bytes): Dbg::parallel_export_unitigs builds the text of each unitig
+// while holding the lock, which reads its first k-mer with k inverse LF steps (selects), so that
+// the export runs on one thread at a time.
+fn export_unitigs<SS: SubsetSeq + Send + Sync, W: Write + Send>(dbg: &Dbg<SS>, out: &mut W, n_threads: usize) {
+    use std::sync::Mutex;
+    const EXPORT_BUFFER: usize = 1 << 20;
+    let n_threads = n_threads.max(1);
+    let out = Mutex::new(out);
+    // One buffer per thread of the pool of iter_unitigs_with_callback (indexed by the thread's
+    // index in that pool), each locked only by its own thread
+    let buffers: Vec<Mutex<Vec<u8>>> = (0..n_threads).map(|_| Mutex::new(Vec::with_capacity(EXPORT_BUFFER + 4096))).collect();
+    let flush = |buffer: &mut Vec<u8>| {
+        out.lock().unwrap().write_all(buffer).unwrap();
+        buffer.clear();
+    };
+    dbg.iter_unitigs_with_callback(|nodes| {
+        let mut buffer = buffers[rayon::current_thread_index().unwrap_or(0) % n_threads].lock().unwrap();
+        buffer.extend_from_slice(b">u\n");
+        dbg.push_unitig_string(nodes, &mut buffer);
+        buffer.push(b'\n');
+        if buffer.len() >= EXPORT_BUFFER {
+            flush(&mut buffer);
+        }
+    }, n_threads);
+    for buffer in &buffers {
+        flush(&mut buffer.lock().unwrap());
+    }
+}
+
+// The index in the subset sequence type T: as it is if T is its type, otherwise converted from its
+// rows, with the same C array, prefix lookup table and RevCompProperty, and select support if
+// it had it.
+fn into_type<SS: SubsetSeq + 'static, T: SubsetSeq + 'static>(index: SbwtIndex<SS>) -> SbwtIndex<T> {
+    let index: Box<dyn std::any::Any> = Box::new(index);
+    match index.downcast::<SbwtIndex<T>>() {
+        Ok(same) => *same,
+        Err(index) => {
+            let index = *index.downcast::<SbwtIndex<SS>>().unwrap();
+            let property = index.rev_comp_property();
+            log::info!("Converting the index to the output type");
+            let (ss, n_kmers, k, c_array, prefix_lookup_table) = index.into_parts();
+            let had_select = ss.has_select_support();
+            let mut converted = T::new_from_bit_vectors(ss.into_bitvectors());
+            if had_select {
+                converted.build_select();
+            }
+            let mut index = SbwtIndex::<T>::from_parts(converted, n_kmers, k, c_array, prefix_lookup_table);
+            index.set_rev_comp_property(property);
+            index
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BitPackedKmerSortingMem;
 
     // From an index with reverse complements: one k-mer of every pair, Disjoint, the k-mers of
-    // the input in one orientation; from a one-orientation index: the input, marked.
+    // the input in one orientation; from a one-orientation index: the input, marked; from an
+    // index marked Disjoint: the input as it is.
     #[test]
     fn remove_revcomp_keeps_one_orientation() {
         let k = 21;
@@ -224,12 +305,37 @@ mod tests {
         let slices: Vec<&[u8]> = kmers.iter().map(|x| x.as_slice()).collect();
         assert!(result.index.lookup_kmers(&slices, true).iter().all(|r| r[0].is_some()));
         // Nothing to remove: the input, marked
-        let again = RemoveRevComp::new(result.index.clone()).n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        let mut unmarked = result.index.clone();
+        unmarked.set_rev_comp_property(RevCompProperty::Unknown);
+        let again = RemoveRevComp::new(unmarked).n_threads(2).mem_gb(1).temp_dir(&temp).run();
         assert!(!again.stats.rebuilt);
+        assert_eq!(again.stats.selection.n_kmers_in, result.index.n_kmers());
         let mut expected = result.index.clone();
         expected.build_select(); // The input is returned with select support
         assert_eq!(again.index.sbwt, expected.sbwt);
         assert_eq!(again.index.rev_comp_property(), RevCompProperty::Disjoint);
+        // Marked Disjoint: returned at once, as it is
+        let marked = RemoveRevComp::new(result.index.clone()).n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        assert!(!marked.stats.rebuilt);
+        assert_eq!(marked.stats.selection, OrientationSelectionStats::default());
+        assert_eq!(marked.index.sbwt, result.index.sbwt);
+        // Built directly in another subset sequence type (the unitigs come in any order, so the
+        // orientations kept may differ from those of the first run): one k-mer of every pair
+        let other = RemoveRevComp::new(full.clone()).subset_seq::<crate::SubsetInterleavedMatrix>().n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        assert!(other.stats.rebuilt);
+        assert_eq!(other.index.rev_comp_property(), RevCompProperty::Disjoint);
+        assert_eq!(2 * other.index.n_kmers(), n_full);
+        assert!(other.index.check_one_orientation(2).is_ok());
+        assert!(other.index.lookup_kmers(&slices, true).iter().all(|r| r[0].is_some()));
+        let converted: SbwtIndex<crate::SubsetInterleavedMatrix> = into_type(result.index.clone());
+        // Nothing to remove, another output type: the input converted, marked, with select support
+        let mut unmarked = result.index.clone();
+        unmarked.set_rev_comp_property(RevCompProperty::Unknown);
+        let again = RemoveRevComp::new(unmarked).subset_seq::<crate::SubsetInterleavedMatrix>().n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        assert!(!again.stats.rebuilt);
+        assert_eq!(again.index.rev_comp_property(), RevCompProperty::Disjoint);
+        assert!(again.index.sbwt().has_select_support());
+        assert_eq!(again.index.sbwt.clone().into_bitvectors(), converted.sbwt.clone().into_bitvectors());
         assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "temporary files left");
         std::fs::remove_dir_all(&temp).unwrap();
     }

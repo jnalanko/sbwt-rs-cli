@@ -539,7 +539,7 @@ fn _par_build_without_redundant_dummies(
 
         if build_sufgroups {
             s.spawn(move |_| {
-                // As for the lcs values: the first mark of a part is that of the minimum of its
+                // As for the lcs values: the first suffix group mark of a part is that of the minimum of its
                 // first lcs value and the last lcs value of the parts before it.
                 let mut last_lcs_value: usize = 0;
                 let mut parts = vec![];
@@ -670,7 +670,7 @@ fn _build_sbwt_region_without_redundant_dummies(
     } else {
         None
     };
-    // One mark per lcs value: lcs value < k - 1. The first one is corrected when the regions are
+    // One suffix group mark per lcs value: lcs value < k - 1. The first one is corrected when the regions are
     // joined, as the first lcs value, so its lcs value is kept.
     let mut sufgroups: Option<BitVec<u64>> = build_sufgroups.then(|| BitVec::with_capacity(capacity));
     let mut first_lcs_value: Option<usize> = None;
@@ -1967,7 +1967,7 @@ where SB: StreamBuilder<usize> + Send + Sync
     } else {
         None
     };
-    // One mark per lcs value: lcs value < k - 1
+    // One suffix group mark per lcs value: lcs value < k - 1
     let mut sufgroups: Option<BitVec<u64>> = build_sufgroups.then(|| BitVec::with_capacity(capacity));
 
     let mut current_set: u8 = 0;

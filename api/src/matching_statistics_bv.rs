@@ -18,7 +18,7 @@ const MS_BV_SLOTS: usize = 32;
 /// `query[i-k+1..=i]` that is found in the index, and the colexicographic interval of that
 /// match.
 ///
-/// The marks give the suffix group of a k-mer, i.e. a contraction from length k to k - 1 only,
+/// The suffix group marks give the suffix group of a k-mer, i.e. a contraction from length k to k - 1 only,
 /// so a match shorter than k cannot be shortened from the left as with the LCS array
 /// ([crate::ContractLeft]). The search goes forward from start positions instead (a "restart
 /// search"): a search from start `s` extends `query[s..]` one character at a time, and the match
@@ -27,7 +27,7 @@ const MS_BV_SLOTS: usize = 32;
 /// k-mer is found, the k-mer at the next start is its (k-1)-suffix extended by one character:
 /// first extended directly from the k-mer (in the SBWT the outgoing edges of a suffix group are
 /// stored at one of its k-mers only), and only if that fails from its suffix group, found with
-/// the marks. Otherwise the search restarts at the next start, from the prefix lookup table of
+/// the suffix group marks. Otherwise the search restarts at the next start, from the prefix lookup table of
 /// the index when no position within its first p characters still needs a result.
 ///
 /// The queries are searched 32 at a time in lockstep (one per slot), with prefetching
@@ -52,7 +52,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
 
     /// Create a new matching statistics index from an SBWT index and its suffix group marks.
     /// [MatchingStatisticsBvIndex::canonical] is taken from [SbwtIndex::rev_comp_property]
-    /// (Disjoint). Panics if the marks do not have one mark per node of the SBWT.
+    /// (Disjoint). Panics if the suffix group marks do not have one mark per node of the SBWT.
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
         let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
@@ -90,17 +90,22 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// With [MatchingStatisticsBvIndex::canonical], a query Q and its reverse complement R are
     /// searched, 32 of each at a time. The reverse complement of a match ending at position `i` of
     /// Q starts at position `|Q| - 1 - i` of R, so it is the longest match starting there: the
-    /// search of R gives it, with its interval, at the moment it leaves that start (the marks
+    /// search of R gives it, with its interval, at the moment it leaves that start (the suffix group marks
     /// cannot shorten a match below k - 1, as the LCS array does). The matches starting after the
     /// last start the search was at end at the end of R; those are searched on their own, only
     /// where they are longer than the forward match. As with the LCS array, the longer of the two
     /// is reported, the forward one if they are as long.
     pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, bool)) {
         if !self.canonical {
-            let results = self.matching_statistics_batched(queries);
-            for (r, result) in results.iter().enumerate() {
-                for (i, (d, interval)) in result.iter().enumerate() {
-                    on_result(r, i, *d, interval, false);
+            // The batched search, MS_BV_SLOTS queries at a time, each group's results in query order
+            for (b, group) in queries.chunks(MS_BV_SLOTS).enumerate() {
+                let base = b * MS_BV_SLOTS;
+                let mut results: Vec<Vec<(usize, Range<usize>)>> = group.iter().map(|q| Vec::with_capacity(q.len())).collect();
+                self.batched_core::<false>(group, |q, _, d, interval| results[q].push((d, interval.clone())), |_, _, _, _| {});
+                for (q, result) in results.iter().enumerate() {
+                    for (i, (d, interval)) in result.iter().enumerate() {
+                        on_result(base + q, i, *d, interval, false);
+                    }
                 }
             }
             return;
@@ -172,7 +177,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// - continuation (the k-mer at the previous start was found): one extension directly from
     ///   that k-mer; prefetched: the rank data at the k-mer;
     /// - group (the direct extension failed): the suffix group of the k-mer and one extension
-    ///   from it; prefetched: the marks around the k-mer;
+    ///   from it; prefetched: the suffix group marks around the k-mer;
     /// - restart: the prefix lookup table entry of the p-mer at the start (if the table may be
     ///   used, else the empty match); prefetched: the entry;
     /// - search step: one extension of the current match; prefetched: the rank data at both ends
@@ -477,7 +482,7 @@ mod tests {
         }
     }
 
-    // Both orientations with the marks equal those with the LCS array: the lengths, intervals and
+    // Both orientations with the suffix group marks equal those with the LCS array: the lengths, intervals and
     // orientations, through every entry point.
     fn check_both_orientations<SS: SubsetSeq>(with_lcs: &MatchingStatisticsIndex<SbwtIndex<SS>, crate::LcsArray>, index: &MatchingStatisticsBvIndex<SS>, qs: &[&[u8]], what: &str) {
         assert!(with_lcs.canonical && index.canonical);

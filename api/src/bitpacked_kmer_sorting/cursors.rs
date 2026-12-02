@@ -399,7 +399,7 @@ pub fn build_lcs_and_sufgroups_disk<const B: usize>(
     };
 
     let sufgroups = build_sufgroups.then(|| {
-        // Mark 0, then the marks of k-mers 1..n
+        // Suffix group mark 0, then the suffix group marks of k-mers 1..n
         let mut first = bitvec::vec::BitVec::<u64, Lsb0>::new();
         first.push(true); // Node 0 (the root dummy) starts the first suffix group
         crate::util::to_usize_words(crate::util::parallel_bitvec_concat(std::iter::once(first).chain(marks_pieces).collect()))

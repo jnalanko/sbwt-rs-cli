@@ -248,19 +248,6 @@ impl InterleavedRank {
         (self.rank(i), self.rank(j))
     }
 
-    /// Like [InterleavedRank::rank_pair], but if `i` and `j` are in the same block, reads the
-    /// block only once. Branches on whether they are in the same block.
-    #[inline]
-    pub fn rank_pair_shared(&self, i: usize, j: usize) -> (usize, usize) {
-        let l = i / BITS_PER_LINE;
-        if l == j / BITS_PER_LINE {
-            let line = &self.lines[l];
-            (line.rank(i % BITS_PER_LINE), line.rank(j % BITS_PER_LINE))
-        } else {
-            self.rank_pair(i, j)
-        }
-    }
-
     /// Hints the CPU to start loading the block that [InterleavedRank::rank] reads for `i`.
     #[inline]
     pub fn prefetch(&self, i: usize) {
@@ -550,11 +537,6 @@ impl SubsetSeq for SubsetInterleavedMatrix {
     }
 
     #[inline]
-    fn rank_pair_shared(&self, c: u8, i: usize, j: usize) -> (usize, usize) {
-        self.rows[c as usize].rank_pair_shared(i, j)
-    }
-
-    #[inline]
     fn prefetch_rank_pair(&self, c: u8, i: usize, j: usize) {
         let row = &self.rows[c as usize];
         row.prefetch(i);
@@ -703,7 +685,6 @@ mod tests {
                 v.prefetch(i);
                 v.prefetch(j);
                 assert_eq!(v.rank_pair(i, j), (ranks[i], ranks[j]));
-                assert_eq!(v.rank_pair_shared(i, j), (ranks[i], ranks[j]), "pair ({}, {})", i, j);
             }
         }
         // Serialization round trip.

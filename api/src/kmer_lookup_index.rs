@@ -83,7 +83,7 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
 }
 
 /// The (k-1)-suffix group marks of an SBWT: one bit per node, set for the first node of each group
-/// of nodes whose k-mers have the same last k-1 characters (the marks of
+/// of nodes whose k-mers have the same last k-1 characters (the suffix group marks of
 /// [Dbg::k_minus_1_marks](crate::dbg::Dbg::k_minus_1_marks)). Built with the construction by
 /// e.g. [run_with_sufgroups](crate::BitPackedKmerSortingMem::run_with_sufgroups).
 ///
@@ -96,12 +96,12 @@ pub struct Sufgroups {
 
 impl Sufgroups {
 
-    /// Construct from the marks, one bit per node of the SBWT.
+    /// Construct from the suffix group marks, one bit per node of the SBWT.
     pub fn new(marks: bitvec::vec::BitVec) -> Self {
         Self{marks}
     }
 
-    /// The marks from the LCS array of an SBWT with k-mers of length `k`: node i is marked iff
+    /// The suffix group marks from the LCS array of an SBWT with k-mers of length `k`: node i is marked iff
     /// lcs\[i\] < k - 1, and node 0 (the root dummy) always.
     pub fn from_lcs(lcs: &crate::LcsArray, k: usize) -> Self {
         let mut marks: bitvec::vec::BitVec = (0..lcs.len()).map(|i| lcs.access(i) + 1 < k).collect();
@@ -111,35 +111,82 @@ impl Sufgroups {
         Self{marks}
     }
 
-    /// The marks computed from the SBWT alone, by inverting its columns (as
+    /// [Sufgroups::from_lcs] from an LCS array file (as written by [crate::LcsArray::serialize]),
+    /// read as a stream: only the suffix group marks are kept in memory, not the LCS array. The file is that
+    /// of an `IntVector` of `simple_sds_sbwt`: the number of values, the bits per value, the number
+    /// of bits, the number of 64-bit words and the words, all little-endian u64; value i in bits
+    /// i * width.. (i + 1) * width, from the lowest bit of a word up.
+    pub fn from_lcs_reader<R: std::io::Read>(input: &mut R, k: usize) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        let read_u64 = |input: &mut R| -> std::io::Result<u64> {
+            let mut b = [0_u8; 8];
+            input.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let (len, width, n_bits, n_words) = (read_u64(input)? as usize, read_u64(input)? as usize, read_u64(input)? as usize, read_u64(input)? as usize);
+        if width == 0 || width > 64 || len.checked_mul(width) != Some(n_bits) || n_bits.div_ceil(64) != n_words {
+            return Err(Error::new(ErrorKind::InvalidData, "not an LCS array file"));
+        }
+        let mask: u128 = (1_u128 << width) - 1;
+        let mut marks = bitvec::vec::BitVec::with_capacity(len);
+        let (mut acc, mut acc_bits) = (0_u128, 0_usize); // Bits read but not used yet, lowest first
+        let mut buf = vec![0_u8; 8 << 16];
+        let mut words_left = n_words;
+        let mut next_word = 0; // In buf
+        let mut words_in_buf = 0;
+        while marks.len() < len {
+            if acc_bits < width {
+                if next_word == words_in_buf {
+                    words_in_buf = words_left.min(buf.len() / 8);
+                    input.read_exact(&mut buf[..8 * words_in_buf])?;
+                    words_left -= words_in_buf;
+                    next_word = 0;
+                }
+                let w = u64::from_le_bytes(buf[8 * next_word..8 * next_word + 8].try_into().unwrap());
+                next_word += 1;
+                acc |= (w as u128) << acc_bits;
+                acc_bits += 64;
+            }
+            let value = (acc & mask) as usize;
+            acc >>= width;
+            acc_bits -= width;
+            marks.push(value + 1 < k);
+        }
+        if !marks.is_empty() {
+            marks.set(0, true); // Node 0 (the root dummy) starts the first suffix group
+        }
+        Ok(Self{marks})
+    }
+
+    /// The suffix group marks computed from the SBWT alone, by inverting its columns (as
     /// [Dbg](crate::dbg::Dbg) does without an LCS array). If `low_ram`, the labels of the inversion
     /// take 3 bits per node instead of a byte, and it takes about twice as long.
     pub fn from_sbwt<SS: SubsetSeq + Sync>(sbwt: &SbwtIndex<SS>, n_threads: usize, low_ram: bool) -> Self {
         Self{marks: if low_ram { sbwt.mark_k_minus_1_mers_low_memory(n_threads) } else { sbwt.mark_k_minus_1_mers(n_threads) }}
     }
 
-    /// The marks, one bit per node of the SBWT.
+    /// The suffix group marks, one bit per node of the SBWT.
     pub fn marks(&self) -> &bitvec::vec::BitVec {
         &self.marks
     }
 
-    /// The marks, one bit per node of the SBWT, e.g. for
+    /// The suffix group marks, one bit per node of the SBWT, e.g. for
     /// [Dbg::new_with_k_minus_1_marks](crate::dbg::Dbg::new_with_k_minus_1_marks).
     pub fn into_marks(self) -> bitvec::vec::BitVec {
         self.marks
     }
 
-    /// Returns the number of marks (the number of nodes of the SBWT).
+    /// Returns the number of suffix group marks (the number of nodes of the SBWT).
     pub fn len(&self) -> usize {
         self.marks.len()
     }
 
-    /// Returns true iff there are no marks.
+    /// Returns true iff there are no suffix group marks.
     pub fn is_empty(&self) -> bool {
         self.marks.is_empty()
     }
 
-    /// Returns the number of bytes used by the marks.
+    /// Returns the number of bytes used by the suffix group marks.
     pub fn size_in_bytes(&self) -> usize {
         self.marks.as_raw_slice().len() * std::mem::size_of::<usize>()
     }
@@ -185,13 +232,13 @@ impl Sufgroups {
         start..std::cmp::min(end, n)
     }
 
-    /// Hints the CPU to load the marks around node `x`. Does not affect any results.
+    /// Hints the CPU to load the suffix group marks around node `x`. Does not affect any results.
     #[inline]
     pub fn prefetch(&self, x: usize) {
         crate::util::prefetch_read(self.marks.as_raw_slice().as_ptr().wrapping_add(x / usize::BITS as usize));
     }
 
-    /// Serialize the marks to the given writer.
+    /// Serialize the suffix group marks to the given writer.
     /// They can then later be loaded with [Sufgroups::load].
     /// Returns number of bytes written.
     pub fn serialize<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<usize> {
@@ -203,7 +250,7 @@ impl Sufgroups {
         Ok(8 + 8 * n_words)
     }
 
-    /// Load marks that were previously serialized with [Sufgroups::serialize].
+    /// Load suffix group marks that were previously serialized with [Sufgroups::serialize].
     pub fn load<R: std::io::Read>(input: &mut R) -> std::io::Result<Self> {
         let mut buf = [0_u8; 8];
         input.read_exact(&mut buf)?;
@@ -248,7 +295,7 @@ enum FskipPhase {
 // The search of one read. A window found is followed by the next window with a continuation: one
 // LF step from the found k-mer with the next character of the read, or, if that fails, from the
 // k-mer's (k-1)-suffix group (all k-mers ending with the same k-1 characters, found with the
-// marks). Otherwise a window is searched from scratch, starting from the prefix lookup table. A
+// suffix group marks). Otherwise a window is searched from scratch, starting from the prefix lookup table. A
 // search that fails after l characters shows that the windows w + l - k..=w, which all contain
 // those l characters, are absent, so after a window that is not found the read looks ahead
 // (the look-ahead window is chosen from the length at which the last search failed), and the
@@ -663,20 +710,8 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
         }
         // Searches from scratch: a full wave, ...
         if waiting.count_ones() as usize >= WAVE {
-            let mut slots = [0_usize; WAVE];
-            for slot in slots.iter_mut() {
-                *slot = waiting.trailing_zeros() as usize;
-                waiting &= waiting - 1;
-            }
-            let results = {
-                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| {
-                    let q = slots[i];
-                    start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k)
-                });
-                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_wave_from_len(intervals, &patterns)
-            };
+            let slots = take_wave::<WAVE>(&mut waiting, WAVE);
+            let results = search_wave(sbwt, &slots, |q| start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k));
             for (i, result) in results.into_iter().enumerate() {
                 handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
             }
@@ -684,23 +719,8 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
             // ... or, with fewer than WAVE waiting and nothing else to do, one wave
             // padded with repeats of its first search, ...
             let count = waiting.count_ones() as usize;
-            let mut slots = [0_usize; WAVE];
-            for slot in slots.iter_mut().take(count) {
-                *slot = waiting.trailing_zeros() as usize;
-                waiting &= waiting - 1;
-            }
-            for i in count..WAVE {
-                slots[i] = slots[0];
-            }
-            let results = {
-                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| {
-                    let q = slots[i];
-                    start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k)
-                });
-                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_wave_from_len(intervals, &patterns)
-            };
+            let slots = take_wave::<WAVE>(&mut waiting, count);
+            let results = search_wave(sbwt, &slots, |q| start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k));
             for (i, result) in results.into_iter().enumerate().take(count) {
                 handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
             }
@@ -1217,11 +1237,12 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
 // Many reads at once, as in restart_kmers_queued_fskip: up to SLOTS reads are in flight, each
 // doing these steps as a small state machine (RunsQueue). In each round, every read in a run does
 // its continuation (prefetched when it was set up; from the suffix group in the next round if the
-// direct extension fails, with the marks prefetched). Every search from scratch (the start of a
+// direct extension fails, with the suffix group marks prefetched). Every search from scratch (the start of a
 // run, a probe of a gallop or bisection) waits in a queue with its prefix lookup table entry
 // prefetched, and whenever at least WAVE reads wait, WAVE of them are searched
 // together with SbwtIndex::search_wave_from_len; when fewer wait and no read can continue,
-// they are searched one at a time. Requires WAVE <= SLOTS <= 64.
+// two or more are searched as one wave padded with repeats of its first search, and a single one
+// alone. Requires WAVE <= SLOTS <= 64.
 #[allow(non_snake_case)]
 fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize, const WAVE: usize>(
     sbwt: &SbwtIndex<SS>,
@@ -1294,20 +1315,20 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS
         }
         // Searches from scratch.
         if queue.waiting.count_ones() as usize >= WAVE {
-            let mut slots = [0_usize; WAVE];
-            for slot in slots.iter_mut() {
-                *slot = queue.waiting.trailing_zeros() as usize;
-                queue.waiting &= queue.waiting - 1;
-            }
-            let results = {
-                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| start_of(&queue.slots[slots[i]], &table.ranges, n, p, k));
-                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_wave_from_len(intervals, &patterns)
-            };
+            let slots = take_wave::<WAVE>(&mut queue.waiting, WAVE);
+            let results = search_wave(sbwt, &slots, |q| start_of(&queue.slots[q], &table.ranges, n, p, k));
             // A k-mer whose p-mer is not in the table counts as failing after p characters (it
             // may fail earlier, which only means that fewer windows are skipped).
             for (i, result) in results.into_iter().enumerate() {
+                queue.handle(slots[i], result.map(|I| I.start).map_err(|n| p + n));
+            }
+        } else if queue.cont == 0 && queue.waiting.count_ones() >= 2 {
+            // Fewer than WAVE waiting and nothing else to do: one wave padded with repeats of its
+            // first search, as in restart_kmers_queued_fskip
+            let count = queue.waiting.count_ones() as usize;
+            let slots = take_wave::<WAVE>(&mut queue.waiting, count);
+            let results = search_wave(sbwt, &slots, |q| start_of(&queue.slots[q], &table.ranges, n, p, k));
+            for (i, result) in results.into_iter().enumerate().take(count) {
                 queue.handle(slots[i], result.map(|I| I.start).map_err(|n| p + n));
             }
         } else if queue.cont == 0 {
@@ -1530,14 +1551,7 @@ pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
             candidates = queue.waiting;
         }
         let count = (candidates.count_ones() as usize).min(WAVE);
-        let mut slots = [0_usize; WAVE];
-        for slot in slots.iter_mut().take(count) {
-            *slot = candidates.trailing_zeros() as usize;
-            candidates &= candidates - 1;
-        }
-        for i in count..WAVE {
-            slots[i] = slots[0];
-        }
+        let slots = take_wave::<WAVE>(&mut candidates, count);
         previous = 0;
         for &q in slots.iter().take(count) {
             previous |= 1 << q;
@@ -1550,12 +1564,7 @@ pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
             };
             queue.handle(slots[0], result.map(|I| I.start).map_err(|c| p + c));
         } else {
-            let results = {
-                let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| start_of(&queue, slots[i], &table.ranges, n));
-                let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
-                let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
-                sbwt.search_wave_from_len(intervals, &patterns)
-            };
+            let results = search_wave(sbwt, &slots, |q| start_of(&queue, q, &table.ranges, n));
             // A k-mer whose p-mer is not in the table counts as failing after p characters (it
             // may fail earlier, which only means that fewer windows are skipped).
             for (i, result) in results.into_iter().enumerate().take(count) {
@@ -1564,6 +1573,34 @@ pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
         }
     }
     queue.result
+}
+
+// Takes the slots of the lowest `count` bits of `waiting` (count <= WAVE) and clears those bits;
+// the rest of the wave is filled with the first slot (a padded wave, whose extra results are
+// not used).
+#[inline(always)]
+fn take_wave<const WAVE: usize>(waiting: &mut u64, count: usize) -> [usize; WAVE] {
+    debug_assert!(count >= 1 && count <= WAVE && count <= waiting.count_ones() as usize);
+    let mut slots = [0_usize; WAVE];
+    for slot in slots.iter_mut().take(count) {
+        *slot = waiting.trailing_zeros() as usize;
+        *waiting &= *waiting - 1;
+    }
+    for i in count..WAVE {
+        slots[i] = slots[0];
+    }
+    slots
+}
+
+// The searches of `slots` as one wave of SbwtIndex::search_wave_from_len: `start_of(q)` is the
+// starting interval of slot q's search (from the prefix lookup table) and the rest of its k-mer.
+#[inline(always)]
+#[allow(non_snake_case)]
+pub(crate) fn search_wave<'b, SS: SubsetSeq, const WAVE: usize>(sbwt: &SbwtIndex<SS>, slots: &[usize; WAVE], start_of: impl Fn(usize) -> (Range<usize>, &'b [u8])) -> [Result<Range<usize>, usize>; WAVE] {
+    let starts: [(Range<usize>, &[u8]); WAVE] = std::array::from_fn(|i| start_of(slots[i]));
+    let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| starts[i].1);
+    let intervals: [Range<usize>; WAVE] = std::array::from_fn(|i| starts[i].0.clone());
+    sbwt.search_wave_from_len(intervals, &patterns)
 }
 
 // Index of the p-mer `read[s..s + p]` in the prefix lookup table (as in
@@ -1855,8 +1892,8 @@ mod tests {
         }
     }
 
-    // Sufgroups::from_lcs and Sufgroups::from_sbwt (with and without low_ram) give the marks the
-    // builders give.
+    // Sufgroups::from_lcs, Sufgroups::from_lcs_reader and Sufgroups::from_sbwt (with and without
+    // low_ram) give the suffix group marks the builders give.
     #[test]
     fn sufgroups_from_lcs_and_sbwt() {
         let seqs: Vec<Vec<u8>> = (0..6_u64).map(|i| crate::util::gen_random_dna_string(200 + 31 * i as usize, 31 + i)).collect();
@@ -1864,7 +1901,11 @@ mod tests {
             for add_rev_comp in [false, true] {
                 let (sbwt, lcs, sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k)
                     .add_rev_comp(add_rev_comp).build_lcs(true).run_with_sufgroups();
-                assert_eq!(Sufgroups::from_lcs(&lcs.unwrap(), k), sufgroups, "k = {}", k);
+                let lcs = lcs.unwrap();
+                assert_eq!(Sufgroups::from_lcs(&lcs, k), sufgroups, "k = {}", k);
+                let mut file = vec![];
+                lcs.serialize(&mut file).unwrap();
+                assert_eq!(Sufgroups::from_lcs_reader(&mut file.as_slice(), k).unwrap(), sufgroups, "k = {}, from the file", k);
                 assert_eq!(Sufgroups::from_sbwt(&sbwt, 2, false), sufgroups, "k = {}", k);
                 assert_eq!(Sufgroups::from_sbwt(&sbwt, 2, true), sufgroups, "k = {}, low ram", k);
             }
@@ -1873,7 +1914,7 @@ mod tests {
 
     // The file of Sufgroups is that of the suffix group marks of Themisto 2: the number of bits as a
     // little-endian u64, then the bits in 64-bit words, little-endian (bit i in bit i % 64 of word
-    // i / 64); and it loads back to the same marks.
+    // i / 64); and it loads back to the same suffix group marks.
     #[test]
     fn sufgroups_file_format() {
         for len in [0_usize, 1, 63, 64, 65, 130] {
@@ -1894,8 +1935,8 @@ mod tests {
         }
     }
 
-    // Sufgroups::group gives the range from the last mark at or before x to the next mark after
-    // x, for marks across word boundaries, dense and sparse, and with bits set past the end in the
+    // Sufgroups::group gives the range from the last suffix group mark at or before x to the next one after
+    // x, for suffix group marks across word boundaries, dense and sparse, and with bits set past the end in the
     // last word (as a loaded file may have).
     #[test]
     fn sufgroups_group() {
@@ -1909,7 +1950,7 @@ mod tests {
                     assert_eq!(sufgroups.group(x), start..end, "len {}, density {}, x {}", len, density, x);
                     sufgroups.prefetch(x);
                 }
-                // Bits past the end of the marks in the last word do not count
+                // Bits past the end of the suffix group marks in the last word do not count
                 let words = len.div_ceil(64);
                 marks.resize(words * 64, true);
                 marks.truncate(len);

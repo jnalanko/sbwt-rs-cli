@@ -67,12 +67,6 @@ pub trait SubsetSeq {
         (self.rank(c, i), self.rank(c, j))
     }
 
-    /// Like [`SubsetSeq::rank_pair`], but implementations may additionally share work that
-    /// depends on `i` and `j` being close to each other, at the cost of a branch.
-    fn rank_pair_shared(&self, c: u8, i: usize, j: usize) -> (usize, usize) {
-        self.rank_pair(c, i, j)
-    }
-
     /// Like calling [`SubsetSeq::prefetch_rank`] for `i` and `j`.
     fn prefetch_rank_pair(&self, c: u8, i: usize, j: usize) {
         self.prefetch_rank(c, i);
@@ -488,7 +482,7 @@ mod tests {
         }
     }
 
-    // rank_pair and rank_pair_shared give the two ranks, for positions close together (the same
+    // rank_pair gives the two ranks, for positions close together (the same
     // block of every implementation) and far apart; prefetching first must not change anything.
     fn test_rank_pair_generic<SS: SubsetSeq>() {
         use rand::{Rng, SeedableRng};
@@ -504,7 +498,6 @@ mod tests {
                     ss.prefetch_rank_pair(c, i, j);
                     let expected = (ss.rank(c, i), ss.rank(c, j));
                     assert_eq!(ss.rank_pair(c, i, j), expected, "rank_pair c = {} ({}, {})", c, i, j);
-                    assert_eq!(ss.rank_pair_shared(c, i, j), expected, "rank_pair_shared c = {} ({}, {})", c, i, j);
                 }
             }
         }

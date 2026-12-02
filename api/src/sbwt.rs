@@ -409,13 +409,6 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         self.C[char_idx] + start..self.C[char_idx] + end
     }
 
-    /// Like [SbwtIndex::lf_step_interval], but with [SubsetSeq::rank_pair_shared].
-    #[inline]
-    pub fn lf_step_interval_shared(&self, interval: &std::ops::Range<usize>, char_idx: usize) -> std::ops::Range<usize> {
-        let (start, end) = self.sbwt.rank_pair_shared(char_idx as u8, interval.start, interval.end);
-        self.C[char_idx] + start..self.C[char_idx] + end
-    }
-
     /// [SbwtIndex::prefetch_lf_step] on both ends of `interval`, with one
     /// [SubsetSeq::prefetch_rank_pair] call.
     #[inline]
@@ -643,7 +636,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// (the k-mer's own if both are in the index).
     ///
     /// Every k-mer is searched from scratch, without suffix group marks or an LCS array (with the
-    /// marks, [KmerLookupIndex::streaming_search](crate::KmerLookupIndex::streaming_search) is
+    /// suffix group marks, [KmerLookupIndex::streaming_search](crate::KmerLookupIndex::streaming_search) is
     /// faster on reads that are in the index). Many reads are searched at once, batched and
     /// prefetched: give it many reads. A search that fails also decides the k-mers that contain
     /// the part of the k-mer searched so far, so that k-mers not in the index cost about one search
@@ -670,29 +663,46 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         assert!(k_prime > 0 && k_prime <= self.k, "k' = {} must be in 1..=k (k = {})", k_prime, self.k);
         if let Some(lcs) = lcs {
             assert_eq!(lcs.len(), self.n_sets(), "the LCS array does not belong to the index");
-            let ms = crate::MatchingStatisticsIndex::new(self, lcs).matching_statistics_batched(queries);
-            return ms.into_iter().map(|m| {
-                m.into_iter().skip(k_prime - 1).map(|(d, interval)| if d >= k_prime { Some(lcs.contract_left(interval, k_prime)) } else { None }).collect()
-            }).collect();
+            // Each match written directly as the result of the k'-mer that ends at its position
+            let mut results: Vec<Vec<Option<std::ops::Range<usize>>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k_prime)]).collect();
+            let mut ms = crate::MatchingStatisticsIndex::new(self, lcs);
+            ms.canonical = false; // Forward only, also for a one-orientation index
+            ms.matching_statistics_batched_with(queries, |r, i, d, interval| {
+                if d >= k_prime {
+                    results[r][i + 1 - k_prime] = Some(lcs.contract_left(interval.clone(), k_prime));
+                }
+            });
+            return results;
         }
         const WAVE: usize = 16;
         let l = self.prefix_lookup_table.prefix_length;
         let skip = if k_prime >= l { l } else { 0 }; // Characters taken from the prefix lookup table
         let mut results: Vec<Vec<Option<std::ops::Range<usize>>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k_prime)]).collect();
-        let windows: Vec<(usize, usize)> = queries.iter().enumerate()
-            .flat_map(|(r, q)| (0..(q.len() + 1).saturating_sub(k_prime)).map(move |j| (r, j))).collect();
-        for wave in windows.chunks(WAVE) {
+        // The windows (query, position) in order, WAVE at a time
+        let mut next = (0_usize, 0_usize);
+        let mut wave = [(0_usize, 0_usize); WAVE];
+        loop {
+            let mut count = 0;
+            while count < WAVE && next.0 < queries.len() {
+                if next.1 + k_prime <= queries[next.0].len() {
+                    wave[count] = next;
+                    count += 1;
+                    next.1 += 1;
+                } else {
+                    next = (next.0 + 1, 0);
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let wave = &wave[..count];
             // A last wave of fewer windows is padded with repeats of its first window
-            let pick = |i: usize| *wave.get(i).unwrap_or(&wave[0]);
-            let starts: [std::ops::Range<usize>; WAVE] = std::array::from_fn(|i| {
-                let (r, j) = pick(i);
-                if skip > 0 { self.prefix_lookup_table.lookup(&queries[r][j..j + skip]) } else { 0..self.n_sets() }
+            let slots: [usize; WAVE] = std::array::from_fn(|i| if i < count { i } else { 0 });
+            let found = crate::kmer_lookup_index::search_wave(self, &slots, |i| {
+                let (r, j) = wave[i];
+                let start = if skip > 0 { self.prefix_lookup_table.lookup(&queries[r][j..j + skip]) } else { 0..self.n_sets() };
+                (start, &queries[r][j + skip..j + k_prime])
             });
-            let patterns: [&[u8]; WAVE] = std::array::from_fn(|i| {
-                let (r, j) = pick(i);
-                &queries[r][j + skip..j + k_prime]
-            });
-            let found = self.search_wave_from_len(starts, &patterns);
             for (i, &(r, j)) in wave.iter().enumerate() {
                 if let Ok(interval) = &found[i] {
                     results[r][j] = Some(interval.clone());
@@ -791,18 +801,33 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [SbwtIndex::find_rev_comp_property]: from the root, then from the nodes that the root does
     /// not reach; 1 bit per node marks the visited nodes. Needs only rank support.
     pub fn visit_kmer_pieces_par<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&self, n_threads: usize, f: F) -> Vec<T> where SS: Sync {
+        self.walk_kmer_pieces(n_threads, None, f).0
+    }
+
+    // visit_kmer_pieces_par, which stops early once `stop` is set (checked before every node; the
+    // pieces of the walks are then not all visited), with the statistics of the walk.
+    fn walk_kmer_pieces<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&self, n_threads: usize, stop: Option<&std::sync::atomic::AtomicBool>, f: F) -> (Vec<T>, WalkStats) where SS: Sync {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let n = self.n_sets();
         let n_threads = n_threads.max(1);
         let visited: Vec<AtomicU64> = (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
         let workers: Vec<std::sync::Mutex<WalkWorker<T>>> = (0..n_threads).map(|_| std::sync::Mutex::new(WalkWorker::default())).collect();
         let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+        let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+        let start = std::time::Instant::now();
         let (visited, workers, f) = (&visited, &workers, &f);
+        // The tree that the root reaches
         thread_pool.install(|| rayon::scope(|s| {
-            s.spawn(move |s| self.walk_pieces_task(vec![(0, vec![])], true, s, visited, workers, f));
+            s.spawn(move |s| self.walk_pieces_task(vec![(0, vec![])], true, s, visited, workers, stop, f));
         }));
-        // The components that the root does not reach, as in check_reverse_complements
+        let tree_s = start.elapsed().as_secs_f64();
+        let kmers_in_tree: usize = workers.iter().map(|w| w.lock().unwrap().n_kmers).sum();
+        // The components that the root does not reach, walked from every node not visited yet, in
+        // chunks of the visited bits. Every pass visits some node if any is left (the walks that
+        // go around a cycle claim all nodes of their component that the others leave); the loop
+        // ends when a pass finds no unvisited node.
         const SCAN_WORDS: usize = 1 << 14;
+        let mut passes = 0;
         loop {
             let found = AtomicBool::new(false);
             let found = &found;
@@ -811,36 +836,53 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                     s.spawn(move |s| {
                         for word in first_word..(first_word + SCAN_WORDS).min(visited.len()) {
                             let mut unvisited = !visited[word].load(Ordering::Relaxed);
-                            while unvisited != 0 {
+                            while unvisited != 0 && !stopped() {
                                 let v = word * 64 + unvisited.trailing_zeros() as usize;
                                 unvisited &= unvisited - 1;
                                 if v < n && visited[word].load(Ordering::Relaxed) >> (v % 64) & 1 == 0 {
                                     found.store(true, Ordering::Relaxed);
-                                    self.walk_pieces_task(vec![(v, vec![])], false, s, visited, workers, f);
+                                    self.walk_pieces_task(vec![(v, vec![])], false, s, visited, workers, stop, f);
                                 }
                             }
                         }
                     });
                 }
             }));
-            if !found.load(Ordering::Relaxed) {
+            passes += 1;
+            if !found.load(Ordering::Relaxed) || stopped() {
                 break;
             }
+            assert!(passes < 1000, "the walks of the components that the root does not reach do not finish");
         }
-        workers.iter().map(|w| std::mem::take(&mut w.lock().unwrap().state)).collect()
+        let stats = WalkStats { tree_s, kmers_in_tree, passes, stopped: stopped() };
+        if !stats.stopped {
+            debug_assert!(visited.iter().enumerate().all(|(i, w)| { let x = w.load(Ordering::Relaxed); i * 64 + 64 > n && x | !((1_u64 << (n % 64)) - 1) == u64::MAX || x == u64::MAX }));
+        }
+        (workers.iter().map(|w| std::mem::take(&mut w.lock().unwrap().state)).collect(), stats)
     }
 
-    // The walk of visit_kmer_pieces_par, as check_walk_task: walks the subtrees of `items` on the
-    // current thread's worker, and spawns tasks with half of the pending branches.
+    // The walk: walks the subtrees of `items` (a node and the last min(depth, k) characters of the
+    // path to it, its own edge character last) on the current thread's worker, and spawns tasks
+    // with half of the pending branches. `from_root`: the walk of the tree that the root reaches,
+    // where the nodes less than k steps from the root are the dummy nodes; otherwise the walk of a
+    // component that the root does not reach, where a node less than k steps from the start of
+    // the walk is passed without claiming it, its k-mer not known yet. Stops when `stop` is set.
     #[allow(clippy::too_many_arguments)]
     fn walk_pieces_task<'s, T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&'s self, items: Vec<(usize, Vec<u8>)>, from_root: bool, s: &rayon::Scope<'s>,
-            visited: &'s [std::sync::atomic::AtomicU64], workers: &'s [std::sync::Mutex<WalkWorker<T>>], f: &'s F) where SS: Sync {
+            visited: &'s [std::sync::atomic::AtomicU64], workers: &'s [std::sync::Mutex<WalkWorker<T>>], stop: Option<&'s std::sync::atomic::AtomicBool>, f: &'s F) where SS: Sync {
+        // Half of the pending branches are handed to other threads when there are SPLIT_AT of
+        // them, or at least two after SPLIT_EVERY nodes without a split (a long walk with few
+        // branches).
         const SPLIT_AT: usize = 64;
         const SPLIT_EVERY: usize = 1 << 12;
         let k = self.k;
+        let stopped = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
         let mut since_split = 0_usize;
         let mut w = workers[rayon::current_thread_index().unwrap_or(0)].lock().unwrap();
         for (v, ctx) in items {
+            if stopped() {
+                break;
+            }
             w.path.clear();
             w.stack.clear();
             w.path.extend_from_slice(&ctx);
@@ -848,6 +890,11 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                 w.push_children(v, self);
             }
             while let Some((x, plen, c)) = w.stack.pop() {
+                if stopped() {
+                    w.stack.clear();
+                    break;
+                }
+                // The current piece ends unless the next node continues it
                 if matches!(w.piece, Some((_, e)) if e != plen) {
                     w.close_piece(f);
                 }
@@ -859,6 +906,9 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                 since_split += 1;
                 if w.stack.len() >= SPLIT_AT || (w.stack.len() >= 2 && since_split >= SPLIT_EVERY) {
                     since_split = 0;
+                    // The oldest branches (nearest the start, so probably the largest subtrees),
+                    // each with the characters of the path to it. Their parents are on the current
+                    // path, so the path holds their characters.
                     let wr = &mut *w;
                     let half = wr.stack.len() / 2;
                     let handed: Vec<(usize, Vec<u8>)> = wr.stack.drain(..half).map(|(y, plen, c)| {
@@ -866,7 +916,9 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                         ctx.push(c);
                         (y, ctx)
                     }).collect();
-                    s.spawn(move |s| self.walk_pieces_task(handed, from_root, s, visited, workers, f));
+                    #[cfg(test)]
+                    WALK_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s.spawn(move |s| self.walk_pieces_task(handed, from_root, s, visited, workers, stop, f));
                 }
             }
             w.close_piece(f);
@@ -920,151 +972,54 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [KmerLookupIndex::streaming_search](crate::KmerLookupIndex::streaming_search) instead,
     /// which finds the next window of a string after a window found with one extension and one
     /// contraction: faster when most reverse complements are in the index (e.g. a
-    /// [RevCompProperty::Closed] index), where a search without the marks is a full search per
-    /// window. Panics if `sufgroups` does not have one mark per node.
+    /// [RevCompProperty::Closed] index), where a search without the suffix group marks is a full search per
+    /// window. Panics if `sufgroups` does not have one suffix group mark per node.
     pub fn count_reverse_complements(&self, n_threads: usize, sufgroups: Option<&Sufgroups>) -> RevCompCounts where SS: Sync {
         self.check_reverse_complements(n_threads, CheckStop::Never, sufgroups).0
     }
 
-    // The counts, and whether the walk stopped early.
+    // The counts, and whether the walk stopped early. The walk of walk_kmer_pieces; every thread
+    // collects the reverse complements of its pieces and looks them up when they reach
+    // CHECK_FLUSH_CHARS (check_flush).
     fn check_reverse_complements(&self, n_threads: usize, stop: CheckStop, sufgroups: Option<&Sufgroups>) -> (RevCompCounts, bool) where SS: Sync {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let n = self.n_sets();
+        use std::sync::atomic::AtomicBool;
+        const CHECK_FLUSH_CHARS: usize = 1 << 20;
         if let Some(sufgroups) = sufgroups {
-            assert_eq!(sufgroups.len(), n, "the suffix group marks do not belong to the index");
+            assert_eq!(sufgroups.len(), self.n_sets(), "the suffix group marks do not belong to the index");
         }
-        let n_threads = n_threads.max(1);
-        let words = || (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect::<Vec<AtomicU64>>();
-        let shared = CheckShared {
-            visited: words(),
-            stop_at: stop,
-            stop: AtomicBool::new(false),
-            present_seen: AtomicBool::new(false),
-            absent_seen: AtomicBool::new(false),
-            sufgroups,
-        };
-        let workers: Vec<std::sync::Mutex<CheckWorker>> = (0..n_threads).map(|_| std::sync::Mutex::new(CheckWorker::default())).collect();
-        let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+        let k = self.k;
+        let shared = CheckShared { stop_at: stop, stop: AtomicBool::new(false), present_seen: AtomicBool::new(false), absent_seen: AtomicBool::new(false), sufgroups };
         let start = std::time::Instant::now();
-        // The tree that the root reaches
-        thread_pool.install(|| rayon::scope(|s| {
-            s.spawn(|s| self.check_walk_task(vec![(0, vec![])], true, s, &shared, &workers));
-        }));
-        let tree_s = start.elapsed().as_secs_f64();
-        let checked_in_tree: usize = workers.iter().map(|w| w.lock().unwrap().n_checked).sum();
-        // The components that the root does not reach, walked from every node not visited yet, in
-        // chunks of the visited bits. Every pass visits some node if any is left (the walks that
-        // go around a cycle claim all nodes of their component that the others leave); the loop
-        // ends when a pass finds no unvisited node.
-        const SCAN_WORDS: usize = 1 << 14;
-        let mut passes = 0;
-        loop {
-            let found = AtomicBool::new(false);
-            let (shared, workers, found) = (&shared, &workers, &found);
-            thread_pool.install(|| rayon::scope(|s| {
-                for first_word in (0..shared.visited.len()).step_by(SCAN_WORDS) {
-                    s.spawn(move |s| {
-                        for word in first_word..(first_word + SCAN_WORDS).min(shared.visited.len()) {
-                            let mut unvisited = !shared.visited[word].load(Ordering::Relaxed);
-                            while unvisited != 0 && !shared.stop.load(Ordering::Relaxed) {
-                                let v = word * 64 + unvisited.trailing_zeros() as usize;
-                                unvisited &= unvisited - 1;
-                                if v < n && shared.visited[word].load(Ordering::Relaxed) >> (v % 64) & 1 == 0 {
-                                    found.store(true, Ordering::Relaxed);
-                                    self.check_walk_task(vec![(v, vec![])], false, s, shared, workers);
-                                }
-                            }
-                        }
-                    });
-                }
-            }));
-            passes += 1;
-            if !found.load(Ordering::Relaxed) || shared.stop.load(Ordering::Relaxed) {
-                break;
+        let (states, walk) = self.walk_kmer_pieces(n_threads, Some(&shared.stop), |st: &mut CheckState, _sets, piece| {
+            st.n_checked += piece.len() - k + 1;
+            let from = st.concat.len();
+            st.concat.extend_from_slice(piece);
+            crate::util::reverse_complement_in_place(&mut st.concat[from..]);
+            st.ends.push(st.concat.len());
+            if st.concat.len() >= CHECK_FLUSH_CHARS {
+                st.flush(self, &shared);
             }
-            assert!(passes < 1000, "the walks of the components that the root does not reach do not finish");
-        }
+        });
         let mut counts = RevCompCounts { n_kmers_checked: 0, n_rc_present: 0, n_palindromes: 0, first_present: None };
         let mut search_s = 0.0;
-        for w in workers {
-            let mut w = w.into_inner().unwrap();
-            w.flush(self, &shared);
-            counts.n_kmers_checked += w.n_checked;
-            counts.n_rc_present += w.n_present;
-            counts.n_palindromes += w.n_palindromes;
-            search_s += w.search_s;
+        for mut st in states {
+            st.flush(self, &shared);
+            counts.n_kmers_checked += st.n_checked;
+            counts.n_rc_present += st.n_present;
+            counts.n_palindromes += st.n_palindromes;
+            search_s += st.search_s;
             if counts.first_present.is_none() {
-                counts.first_present = w.first_present;
+                counts.first_present = st.first_present;
             }
         }
-        let stopped = shared.stop.load(Ordering::Relaxed);
+        let stopped = walk.stopped;
         log::info!("Checked {} k-mers in {:.1} s ({:.1} s for the {} that the root reaches, then {} passes over the rest; the searches {:.1} thread seconds){}: {} with their reverse complement in the index, {} palindromes",
-            counts.n_kmers_checked, start.elapsed().as_secs_f64(), tree_s, checked_in_tree, passes, search_s,
+            counts.n_kmers_checked, start.elapsed().as_secs_f64(), walk.tree_s, walk.kmers_in_tree, walk.passes, search_s,
             if stopped { ", stopped early" } else { "" }, counts.n_rc_present, counts.n_palindromes);
         if !stopped {
-            debug_assert!(shared.visited.iter().enumerate().all(|(i, w)| { let x = w.load(Ordering::Relaxed); i * 64 + 64 > n && x | !((1_u64 << (n % 64)) - 1) == u64::MAX || x == u64::MAX }));
             debug_assert_eq!(counts.n_kmers_checked, self.n_kmers());
         }
         (counts, stopped)
-    }
-
-    // The check: walks the subtrees of `items` (a node and the last min(depth, k) characters of the
-    // path to it, its own edge character last) on the current thread's worker, and spawns tasks
-    // with half of the pending branches. `from_root`: the walk of the tree that the root reaches,
-    // where the nodes less than k steps from the root are the dummy nodes; otherwise the walk of a
-    // component that the root does not reach, where a node less than k steps from the start of
-    // the walk is passed without claiming it, its k-mer not known yet.
-    fn check_walk_task<'s>(&'s self, items: Vec<(usize, Vec<u8>)>, from_root: bool, s: &rayon::Scope<'s>,
-                           shared: &'s CheckShared, workers: &'s [std::sync::Mutex<CheckWorker>]) where SS: Sync {
-        // Half of the pending branches are handed to other threads when there are SPLIT_AT of
-        // them, or at least two after SPLIT_EVERY nodes without a split (a long walk with few
-        // branches).
-        const SPLIT_AT: usize = 64;
-        const SPLIT_EVERY: usize = 1 << 12;
-        let k = self.k;
-        let mut since_split = 0_usize;
-        let mut w = workers[rayon::current_thread_index().unwrap_or(0)].lock().unwrap();
-        for (v, ctx) in items {
-            if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            w.path.clear();
-            w.stack.clear();
-            w.path.extend_from_slice(&ctx);
-            if w.visit(v, from_root, k, shared) {
-                w.push_children(v, self);
-            }
-            while let Some((x, plen, c)) = w.stack.pop() {
-                if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    w.stack.clear();
-                    break;
-                }
-                w.close_segment_unless_extended(plen, self, shared);
-                w.path.truncate(plen);
-                w.path.push(c);
-                if w.visit(x, from_root, k, shared) {
-                    w.push_children(x, self);
-                }
-                since_split += 1;
-                if w.stack.len() >= SPLIT_AT || (w.stack.len() >= 2 && since_split >= SPLIT_EVERY) {
-                    since_split = 0;
-                    // The oldest branches (nearest the start, so probably the largest subtrees),
-                    // each with the characters of the path to it. Their parents are on the current
-                    // path, so the path holds their characters.
-                    let wr = &mut *w;
-                    let half = wr.stack.len() / 2;
-                    let handed: Vec<(usize, Vec<u8>)> = wr.stack.drain(..half).map(|(y, plen, c)| {
-                        let mut ctx = wr.path[plen.saturating_sub(k - 1)..plen].to_vec();
-                        ctx.push(c);
-                        (y, ctx)
-                    }).collect();
-                    #[cfg(test)]
-                    CHECK_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    s.spawn(move |s| self.check_walk_task(handed, from_root, s, shared, workers));
-                }
-            }
-            w.close_segment(self, shared);
-        }
     }
 
     /// Internal function: construct from parts.
@@ -1564,10 +1519,9 @@ enum CheckStop {
     WhenUnknown,    // such a k-mer and one whose reverse complement is not (neither Closed nor Disjoint)
 }
 
-// The state that the threads of the check share: the visited (claimed) nodes, when to stop, and
-// the suffix group marks for the lookups, if given.
+// The state that the threads of the check share: when to stop, and the suffix group marks for the
+// lookups, if given.
 struct CheckShared<'a> {
-    visited: Vec<std::sync::atomic::AtomicU64>,
     stop_at: CheckStop,
     stop: std::sync::atomic::AtomicBool,
     present_seen: std::sync::atomic::AtomicBool,
@@ -1575,20 +1529,23 @@ struct CheckShared<'a> {
     sufgroups: Option<&'a Sufgroups>,
 }
 
-// The number of times the check handed branches to other threads (for a test).
+// The number of times a walk of walk_kmer_pieces handed branches to other threads (for a test).
 #[cfg(test)]
-static CHECK_SPLITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WALK_SPLITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-// The state of one thread of the check: its walk (the path to the current node, the pending
-// branches as (node, length of the path to its parent, edge character)), the current branch-free
-// segment of the path whose windows are k-mers of the index, and the reverse complements of the
-// finished segments, looked up when they reach FLUSH_CHARS.
+// What walk_kmer_pieces did: the time of the walk of the tree that the root reaches and the
+// k-mers in it, the passes over the rest, and whether it stopped early.
+struct WalkStats {
+    tree_s: f64,
+    kmers_in_tree: usize,
+    passes: usize,
+    stopped: bool,
+}
+
+// The state of one thread of the check: the reverse complements of its pieces of the walk, not
+// looked up yet, and its counts.
 #[derive(Default)]
-struct CheckWorker {
-    path: Vec<u8>,
-    stack: Vec<(usize, usize, u8)>,
-    set: Vec<u8>,
-    segment: Option<(usize, usize)>, // [start, end) in path
+struct CheckState {
     concat: Vec<u8>,
     ends: Vec<usize>,
     n_checked: usize,
@@ -1598,72 +1555,7 @@ struct CheckWorker {
     search_s: f64,
 }
 
-impl CheckWorker {
-    const FLUSH_CHARS: usize = 1 << 20;
-
-    // Visits node v, with the path to it in self.path. A node whose k-mer is known (the path has
-    // at least k characters), or any node of the tree that the root reaches, is claimed; it is not
-    // visited if another walk has claimed it. A node whose k-mer is not known yet is passed
-    // unless claimed. Returns whether the walk goes on to its children.
-    fn visit(&mut self, v: usize, from_root: bool, k: usize, shared: &CheckShared) -> bool {
-        use std::sync::atomic::Ordering;
-        let bit = 1_u64 << (v % 64);
-        let word = &shared.visited[v / 64];
-        if self.path.len() >= k || from_root {
-            if word.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
-                return false;
-            }
-            if self.path.len() >= k {
-                self.extend_segment(k);
-            }
-            true
-        } else {
-            word.load(Ordering::Relaxed) & bit == 0
-        }
-    }
-
-    // The k-mer at the end of the path is one of the index: extends the current segment by it,
-    // or starts a segment with it.
-    fn extend_segment(&mut self, k: usize) {
-        let end = self.path.len();
-        self.segment = match self.segment {
-            Some((start, e)) if e + 1 == end => Some((start, end)),
-            None => Some((end - k, end)),
-            Some(_) => unreachable!("a segment not closed before the path changed"),
-        };
-    }
-
-    // Before the path is cut to `plen` characters: the current segment ends unless the next node
-    // continues it.
-    fn close_segment_unless_extended<SS: SubsetSeq>(&mut self, plen: usize, sbwt: &SbwtIndex<SS>, shared: &CheckShared) {
-        if matches!(self.segment, Some((_, e)) if e != plen) {
-            self.close_segment(sbwt, shared);
-        }
-    }
-
-    fn close_segment<SS: SubsetSeq>(&mut self, sbwt: &SbwtIndex<SS>, shared: &CheckShared) {
-        if let Some((start, end)) = self.segment.take() {
-            self.n_checked += end - start - sbwt.k() + 1;
-            let from = self.concat.len();
-            self.concat.extend_from_slice(&self.path[start..end]);
-            crate::util::reverse_complement_in_place(&mut self.concat[from..]);
-            self.ends.push(self.concat.len());
-            if self.concat.len() >= Self::FLUSH_CHARS {
-                self.flush(sbwt, shared);
-            }
-        }
-    }
-
-    fn push_children<SS: SubsetSeq>(&mut self, v: usize, sbwt: &SbwtIndex<SS>) {
-        self.set.clear();
-        sbwt.sbwt.append_set_to_buf(v, &mut self.set);
-        for &c in self.set.iter() {
-            let w = sbwt.lf_step(v, c as usize);
-            sbwt.prefetch_lf_step(w, 0); // Its set is read when it is visited
-            self.stack.push((w, self.path.len(), DNA_ALPHABET[c as usize]));
-        }
-    }
-
+impl CheckState {
     // Looks up the collected reverse complements. A window found is the reverse complement of a
     // k-mer of the index that is in the index too (a palindrome if it equals that k-mer); a window
     // not found is that of a k-mer whose reverse complement is not in the index.
@@ -1736,8 +1628,10 @@ impl CheckWorker {
     }
 }
 
-// The state of one thread of SbwtIndex::visit_kmer_pieces_par: its walk (as CheckWorker), the
-// current piece [start, end) of the path and the sets of its k-mers, and the caller's state.
+// The state of one thread of SbwtIndex::visit_kmer_pieces_par (walk_kmer_pieces): its walk (the
+// path to the current node, the pending branches as (node, length of the path to its parent, edge
+// character)), the current piece [start, end) of the path and the sets of its k-mers, the k-mers
+// visited, and the caller's state.
 #[derive(Default)]
 struct WalkWorker<T> {
     path: Vec<u8>,
@@ -1745,12 +1639,16 @@ struct WalkWorker<T> {
     set: Vec<u8>,
     piece: Option<(usize, usize)>,
     piece_sets: Vec<usize>,
+    n_kmers: usize,
     state: T,
 }
 
 impl<T> WalkWorker<T> {
-    // As CheckWorker::visit, with the visited bits given; a node whose k-mer is known extends the
-    // current piece.
+    // Visits node v, with the path to it in self.path. A node whose k-mer is known (the path has
+    // at least k characters), or any node of the tree that the root reaches, is claimed; it is not
+    // visited if another walk has claimed it. A node whose k-mer is not known yet is passed
+    // unless claimed. Returns whether the walk goes on to its children. A node whose k-mer is
+    // known extends the current piece.
     fn visit(&mut self, v: usize, from_root: bool, k: usize, visited: &[std::sync::atomic::AtomicU64]) -> bool {
         use std::sync::atomic::Ordering;
         let bit = 1_u64 << (v % 64);
@@ -1767,6 +1665,7 @@ impl<T> WalkWorker<T> {
                     Some(_) => unreachable!("a piece not closed before the path changed"),
                 };
                 self.piece_sets.push(v);
+                self.n_kmers += 1;
             }
             true
         } else {
@@ -1995,7 +1894,7 @@ mod tests {
         }
     }
 
-    // lf_step_interval and lf_step_interval_shared give lf_step at both ends of the interval, for
+    // lf_step_interval gives lf_step at both ends of the interval, for
     // every interval of the search of every k-mer of some sequences; prefetching first must not
     // change anything.
     #[test]
@@ -2011,7 +1910,6 @@ mod tests {
                     sbwt.prefetch_lf_step_interval(&interval, c);
                     let expected = sbwt.lf_step(interval.start, c)..sbwt.lf_step(interval.end, c);
                     assert_eq!(sbwt.lf_step_interval(&interval, c), expected);
-                    assert_eq!(sbwt.lf_step_interval_shared(&interval, c), expected);
                     interval = expected;
                 }
             }
@@ -2286,8 +2184,8 @@ mod tests {
                         let counts = sbwt.count_reverse_complements(n_threads, None);
                         // The same counts with the suffix group marks (first_present may be another k-mer)
                         let with_marks = sbwt.count_reverse_complements(n_threads, Some(&sufgroups));
-                        assert_eq!(with_marks, RevCompCounts { first_present: with_marks.first_present.clone(), ..counts.clone() }, "{} (with the marks)", what);
-                        assert_eq!(with_marks.first_present.is_some(), counts.first_present.is_some(), "{} (with the marks)", what);
+                        assert_eq!(with_marks, RevCompCounts { first_present: with_marks.first_present.clone(), ..counts.clone() }, "{} (with the suffix group marks)", what);
+                        assert_eq!(with_marks.first_present.is_some(), counts.first_present.is_some(), "{} (with the suffix group marks)", what);
                         assert_eq!(counts.n_kmers_checked, sbwt.n_kmers(), "{}", what);
                         assert_eq!(counts.n_rc_present, present.len(), "{}", what);
                         assert_eq!(counts.n_palindromes, palindromes, "{}", what);
@@ -2298,16 +2196,16 @@ mod tests {
                             assert!(present.is_empty(), "{}", what);
                         }
                         assert_eq!(sbwt.find_rev_comp_property(n_threads, None), expected_property, "{}", what);
-                        assert_eq!(sbwt.find_rev_comp_property(n_threads, Some(&sufgroups)), expected_property, "{} (with the marks)", what);
+                        assert_eq!(sbwt.find_rev_comp_property(n_threads, Some(&sufgroups)), expected_property, "{} (with the suffix group marks)", what);
                         match sbwt.check_one_orientation(n_threads) {
                             Ok(()) => assert!(present.is_empty(), "{}", what),
                             Err(_) => assert!(!present.is_empty(), "{}", what),
                         }
                     }
                     if name == "many related" && k == 31 {
-                        let before = CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed);
+                        let before = WALK_SPLITS.load(std::sync::atomic::Ordering::Relaxed);
                         sbwt.count_reverse_complements(8, None);
-                        assert!(CHECK_SPLITS.load(std::sync::atomic::Ordering::Relaxed) > before, "the walk was never split, rc = {}", rc);
+                        assert!(WALK_SPLITS.load(std::sync::atomic::Ordering::Relaxed) > before, "the walk was never split, rc = {}", rc);
                     }
                     let interleaved = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(rc).subset_seq::<SubsetInterleavedMatrix>().run().0;
                     let counts = interleaved.count_reverse_complements(4, None);
