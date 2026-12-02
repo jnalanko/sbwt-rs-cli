@@ -658,9 +658,14 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     ///
     /// Only the k'-mers as they are in the queries are searched, not their reverse complements.
     /// Panics if `k_prime` is 0 or larger than k.
+    ///
+    /// Panics on a one-orientation index ([RevCompProperty::Disjoint]): there a k'-mer may be in the
+    /// index only as its reverse complement, which this search would report as not found; the
+    /// search in both orientations is not supported yet.
     pub fn lookup_ranges(&self, queries: &[&[u8]], k_prime: usize, lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<std::ops::Range<usize>>>> {
         use crate::ContractLeft;
         assert!(k_prime > 0 && k_prime <= self.k, "k' = {} must be in 1..=k (k = {})", k_prime, self.k);
+        assert!(self.rev_comp != RevCompProperty::Disjoint, "lookup_ranges searches forward only and does not support a one-orientation (Disjoint) index yet");
         if let Some(lcs) = lcs {
             assert_eq!(lcs.len(), self.n_sets(), "the LCS array does not belong to the index");
             // Each match written directly as the result of the k'-mer that ends at its position
@@ -716,7 +721,9 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [SbwtIndex::lookup_ranges] with k' = k, where every interval found holds one SBWT set.
     /// With `lcs`, from the matching statistics; without, the same as
     /// [SbwtIndex::lookup_kmers] (forward only), which searches from scratch with skips.
+    /// Panics on a one-orientation index ([RevCompProperty::Disjoint]), as [SbwtIndex::lookup_ranges].
     pub fn lookup_ranks(&self, queries: &[&[u8]], lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<usize>>> {
+        assert!(self.rev_comp != RevCompProperty::Disjoint, "lookup_ranks searches forward only and does not support a one-orientation (Disjoint) index yet");
         match lcs {
             Some(_) => self.lookup_ranges(queries, self.k, lcs).into_iter().map(|read| {
                 read.into_iter().map(|interval| interval.map(|interval| {
@@ -801,12 +808,14 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [SbwtIndex::find_rev_comp_property]: from the root, then from the nodes that the root does
     /// not reach; 1 bit per node marks the visited nodes. Needs only rank support.
     pub fn visit_kmer_pieces_par<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&self, n_threads: usize, f: F) -> Vec<T> where SS: Sync {
-        self.walk_kmer_pieces(n_threads, None, f).0
+        self.walk_kmer_pieces::<T, F, true>(n_threads, None, f).0
     }
 
     // visit_kmer_pieces_par, which stops early once `stop` is set (checked before every node; the
     // pieces of the walks are then not all visited), with the statistics of the walk.
-    fn walk_kmer_pieces<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&self, n_threads: usize, stop: Option<&std::sync::atomic::AtomicBool>, f: F) -> (Vec<T>, WalkStats) where SS: Sync {
+    // With SETS false, `sets` is empty: the sets of the k-mers are not recorded (the check does not
+    // need them, and recording one per k-mer made it 31% slower, job 3268076).
+    fn walk_kmer_pieces<T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync, const SETS: bool>(&self, n_threads: usize, stop: Option<&std::sync::atomic::AtomicBool>, f: F) -> (Vec<T>, WalkStats) where SS: Sync {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let n = self.n_sets();
         let n_threads = n_threads.max(1);
@@ -818,7 +827,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         let (visited, workers, f) = (&visited, &workers, &f);
         // The tree that the root reaches
         thread_pool.install(|| rayon::scope(|s| {
-            s.spawn(move |s| self.walk_pieces_task(vec![(0, vec![])], true, s, visited, workers, stop, f));
+            s.spawn(move |s| self.walk_pieces_task::<T, F, SETS>(vec![(0, vec![])], true, s, visited, workers, stop, f));
         }));
         let tree_s = start.elapsed().as_secs_f64();
         let kmers_in_tree: usize = workers.iter().map(|w| w.lock().unwrap().n_kmers).sum();
@@ -841,7 +850,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                                 unvisited &= unvisited - 1;
                                 if v < n && visited[word].load(Ordering::Relaxed) >> (v % 64) & 1 == 0 {
                                     found.store(true, Ordering::Relaxed);
-                                    self.walk_pieces_task(vec![(v, vec![])], false, s, visited, workers, stop, f);
+                                    self.walk_pieces_task::<T, F, SETS>(vec![(v, vec![])], false, s, visited, workers, stop, f);
                                 }
                             }
                         }
@@ -868,7 +877,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     // component that the root does not reach, where a node less than k steps from the start of
     // the walk is passed without claiming it, its k-mer not known yet. Stops when `stop` is set.
     #[allow(clippy::too_many_arguments)]
-    fn walk_pieces_task<'s, T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync>(&'s self, items: Vec<(usize, Vec<u8>)>, from_root: bool, s: &rayon::Scope<'s>,
+    fn walk_pieces_task<'s, T: Default + Send, F: Fn(&mut T, &[usize], &[u8]) + Sync, const SETS: bool>(&'s self, items: Vec<(usize, Vec<u8>)>, from_root: bool, s: &rayon::Scope<'s>,
             visited: &'s [std::sync::atomic::AtomicU64], workers: &'s [std::sync::Mutex<WalkWorker<T>>], stop: Option<&'s std::sync::atomic::AtomicBool>, f: &'s F) where SS: Sync {
         // Half of the pending branches are handed to other threads when there are SPLIT_AT of
         // them, or at least two after SPLIT_EVERY nodes without a split (a long walk with few
@@ -886,7 +895,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
             w.path.clear();
             w.stack.clear();
             w.path.extend_from_slice(&ctx);
-            if w.visit(v, from_root, k, visited) {
+            if w.visit::<SETS>(v, from_root, k, visited) {
                 w.push_children(v, self);
             }
             while let Some((x, plen, c)) = w.stack.pop() {
@@ -900,7 +909,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                 }
                 w.path.truncate(plen);
                 w.path.push(c);
-                if w.visit(x, from_root, k, visited) {
+                if w.visit::<SETS>(x, from_root, k, visited) {
                     w.push_children(x, self);
                 }
                 since_split += 1;
@@ -918,7 +927,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                     }).collect();
                     #[cfg(test)]
                     WALK_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    s.spawn(move |s| self.walk_pieces_task(handed, from_root, s, visited, workers, stop, f));
+                    s.spawn(move |s| self.walk_pieces_task::<T, F, SETS>(handed, from_root, s, visited, workers, stop, f));
                 }
             }
             w.close_piece(f);
@@ -990,7 +999,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         let k = self.k;
         let shared = CheckShared { stop_at: stop, stop: AtomicBool::new(false), present_seen: AtomicBool::new(false), absent_seen: AtomicBool::new(false), sufgroups };
         let start = std::time::Instant::now();
-        let (states, walk) = self.walk_kmer_pieces(n_threads, Some(&shared.stop), |st: &mut CheckState, _sets, piece| {
+        let (states, walk) = self.walk_kmer_pieces::<CheckState, _, false>(n_threads, Some(&shared.stop), |st: &mut CheckState, _sets, piece| {
             st.n_checked += piece.len() - k + 1;
             let from = st.concat.len();
             st.concat.extend_from_slice(piece);
@@ -1649,7 +1658,8 @@ impl<T> WalkWorker<T> {
     // visited if another walk has claimed it. A node whose k-mer is not known yet is passed
     // unless claimed. Returns whether the walk goes on to its children. A node whose k-mer is
     // known extends the current piece.
-    fn visit(&mut self, v: usize, from_root: bool, k: usize, visited: &[std::sync::atomic::AtomicU64]) -> bool {
+    // With SETS, the set of each k-mer is recorded for the piece.
+    fn visit<const SETS: bool>(&mut self, v: usize, from_root: bool, k: usize, visited: &[std::sync::atomic::AtomicU64]) -> bool {
         use std::sync::atomic::Ordering;
         let bit = 1_u64 << (v % 64);
         let word = &visited[v / 64];
@@ -1664,7 +1674,9 @@ impl<T> WalkWorker<T> {
                     None => Some((end - k, end)),
                     Some(_) => unreachable!("a piece not closed before the path changed"),
                 };
-                self.piece_sets.push(v);
+                if SETS {
+                    self.piece_sets.push(v);
+                }
                 self.n_kmers += 1;
             }
             true
@@ -2218,6 +2230,21 @@ mod tests {
     // lookup_ranges with and without the LCS array equals searching every k'-mer on its own, for
     // every k' from 1 to k (shorter and longer than the prefix lookup table); lookup_ranks equals
     // the k-mer lookups.
+    // lookup_ranges and lookup_ranks refuse a one-orientation index, with and without the LCS array.
+    #[test]
+    fn lookup_ranges_refuse_disjoint() {
+        let seqs: Vec<Vec<u8>> = vec![crate::util::gen_random_dna_string(200, 3)];
+        let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_vecs(&seqs, 15).one_orientation(true).build_lcs(true).run();
+        let lcs = lcs.unwrap();
+        assert_eq!(sbwt.rev_comp_property(), RevCompProperty::Disjoint);
+        let queries: Vec<&[u8]> = vec![&seqs[0][..50]];
+        for with_lcs in [false, true] {
+            let lcs = with_lcs.then_some(&lcs);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sbwt.lookup_ranges(&queries, 10, lcs))).is_err(), "lookup_ranges, LCS {}", with_lcs);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sbwt.lookup_ranks(&queries, lcs))).is_err(), "lookup_ranks, LCS {}", with_lcs);
+        }
+    }
+
     #[test]
     fn lookup_ranges_match_search() {
         let seqs: Vec<Vec<u8>> = (0..5_u64).map(|i| crate::util::gen_random_dna_string(150 + 37 * i as usize, 91 + i)).collect();

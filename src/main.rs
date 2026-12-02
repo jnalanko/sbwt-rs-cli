@@ -577,15 +577,17 @@ fn compute_sufgroups(index: &SbwtIndexVariant, indexfile: &std::path::Path, n_th
     sufgroups
 }
 
-// The query batches (sbwt::QueryBatch) of lookup and matching-statistics: provisional values, to be
-// set from benchmarks. QUERY_BATCH_BASES is about 10,000 reads of 200 bp, the earlier batch size.
-const QUERY_BATCH_BASES: usize = 2_000_000;
-const QUERY_PIECE_LEN: usize = 100_000;
-const QUERY_MIN_TAIL: usize = 10_000;
+// The query batches (sbwt::QueryBatch) of lookup and matching-statistics: at least Themisto's
+// 10,000 bases and at least 64 pieces (reads, or pieces of long reads), long reads cut into pieces
+// of QUERY_PIECE_LEN. The piece length is provisional, to be set from benchmarks.
+const QUERY_BATCH_BASES: usize = 10_000;
+const QUERY_BATCH_PIECES: usize = 64;
+const QUERY_PIECE_LEN: usize = 1_000;
+const QUERY_MIN_TAIL: usize = 100;
 
 // lookup_query with a batched search (KmerLookupIndex::streaming_search with the suffix group marks,
 // or SbwtIndex::lookup_kmers without them): the reads are read in query batches of at least
-// QUERY_BATCH_BASES bases, long reads cut into pieces (sbwt::QueryBatch), with the same output.
+// QUERY_BATCH_BASES bases and QUERY_BATCH_PIECES pieces, long reads cut into pieces (sbwt::QueryBatch), with the same output.
 // If both_orientations, a k-mer is looked up in both orientations.
 // With `lcs` (and no suffix group marks), the k-mers are looked up with the batched matching
 // statistics and the LCS array: forward only with SbwtIndex::lookup_ranks; in both orientations
@@ -595,9 +597,9 @@ const QUERY_MIN_TAIL: usize = 10_000;
 fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, lcs: Option<&LcsArray>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool, both_orientations: bool) {
     log::info!("k = {}, precalc length = {}, # kmers = {}, # sbwt sets = {}", sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
     match (sufgroups, lcs) {
-        (Some(_), _) => log::info!("Searching with the suffix group marks, in query batches of {} bases", QUERY_BATCH_BASES),
-        (None, Some(_)) => log::info!("Searching with the matching statistics and the LCS array, in query batches of {} bases", QUERY_BATCH_BASES),
-        (None, None) => log::info!("Searching each k-mer from scratch, in query batches of {} bases", QUERY_BATCH_BASES),
+        (Some(_), _) => log::info!("Searching with the suffix group marks, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
+        (None, Some(_)) => log::info!("Searching with the matching statistics and the LCS array, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
+        (None, None) => log::info!("Searching each k-mer from scratch, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
     }
 
     let index = sufgroups.map(|sufgroups| {
@@ -612,7 +614,7 @@ fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&
     let mut n_query_kmers = 0_usize;
     let mut n_found = 0_usize;
     let mut batch = sbwt::QueryBatch::new();
-    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
+    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
         let pieces = batch.pieces();
         let results = batch.kmer_results_to_reads(match &index {
             Some(index) => index.streaming_search(&pieces),
@@ -792,7 +794,7 @@ enum MsSupport {
     Sufgroups(Sufgroups),
 }
 
-// The reads are read in query batches of at least QUERY_BATCH_BASES bases, long reads cut into pieces
+// The reads are read in query batches of at least QUERY_BATCH_BASES bases and QUERY_BATCH_PIECES pieces, long reads cut into pieces
 // (sbwt::QueryBatch), and searched with the batched search of MatchingStatisticsIndex or
 // MatchingStatisticsBvIndex, with the same output as one read at a time.
 fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, support: &MsSupport, queryfile: &std::path::Path, outfile: Option<&std::path::Path>) {
@@ -806,7 +808,7 @@ fn matching_statistics<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, support: &MsSupport,
     let mut elapsed_without_io = std::time::Duration::from_nanos(0);
     let start_time = std::time::Instant::now();
     let mut batch = sbwt::QueryBatch::new();
-    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
+    while batch.fill(&mut query_reader, QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN, QUERY_MIN_TAIL, sbwt.k()) {
         let pieces = batch.pieces();
         total_query_length += batch.n_bases();
         let ms_start_time = std::time::Instant::now();

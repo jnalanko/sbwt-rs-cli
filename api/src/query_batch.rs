@@ -28,8 +28,9 @@ impl SeqRecordStream for crate::FastXReader {
 /// The reads loaded at once from a [SeqStream] (or a [SeqRecordStream], with names), with long reads
 /// cut into pieces for the batched searches.
 ///
-/// [QueryBatch::fill] reads until the batch has at least `max_bases` bases; a read is never split
-/// between two batches. A read longer than `piece_len` is cut into pieces of `piece_len` characters
+/// [QueryBatch::fill] reads until the batch has at least `min_bases` bases and at least
+/// `min_pieces` pieces (e.g. enough to fill the slots of the batched searches); a read is never
+/// split between two batches. A read longer than `piece_len` is cut into pieces of `piece_len` characters
 /// that overlap by k - 1, so that their k-mers are exactly those of the read, each in one piece; a
 /// last piece shorter than `min_tail` characters is not made, the piece before it extends to the end
 /// of the read instead. [QueryBatch::pieces] are the input to the batched searches (e.g.
@@ -64,21 +65,21 @@ impl QueryBatch {
         Self { first_read, ..Self::default() }
     }
 
-    /// Clears the batch and reads from `stream` until it has at least `max_bases` bases or the
-    /// stream ends; see [QueryBatch]. Returns false if the stream had no read left (the batch is
+    /// Clears the batch and reads from `stream` until it has at least `min_bases` bases and at
+    /// least `min_pieces` pieces, or the stream ends; see [QueryBatch]. Returns false if the stream had no read left (the batch is
     /// then empty).
     ///
     /// Panics if `piece_len < k` or `k == 0`.
-    pub fn fill(&mut self, stream: &mut impl SeqStream, max_bases: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
-        self.fill_impl(Plain(stream), max_bases, piece_len, min_tail, k)
+    pub fn fill(&mut self, stream: &mut impl SeqStream, min_bases: usize, min_pieces: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
+        self.fill_impl(Plain(stream), min_bases, min_pieces, piece_len, min_tail, k)
     }
 
     /// Like [QueryBatch::fill], and keeps the name of every read ([QueryBatch::name]).
-    pub fn fill_with_names(&mut self, stream: &mut impl SeqRecordStream, max_bases: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
-        self.fill_impl(Named(stream), max_bases, piece_len, min_tail, k)
+    pub fn fill_with_names(&mut self, stream: &mut impl SeqRecordStream, min_bases: usize, min_pieces: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
+        self.fill_impl(Named(stream), min_bases, min_pieces, piece_len, min_tail, k)
     }
 
-    fn fill_impl(&mut self, mut source: impl NextRecord, max_bases: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
+    fn fill_impl(&mut self, mut source: impl NextRecord, min_bases: usize, min_pieces: usize, piece_len: usize, min_tail: usize, k: usize) -> bool {
         assert!(k > 0, "k must be positive");
         assert!(piece_len >= k, "the piece length {} is shorter than k = {}", piece_len, k);
         self.first_read = self.next_first_read();
@@ -90,7 +91,7 @@ impl QueryBatch {
         self.pieces.clear();
         self.piece_reads.clear();
         self.k = k;
-        while self.buf.len() < max_bases.max(1) {
+        while self.buf.len() < min_bases.max(1) || self.pieces.len() < min_pieces {
             let Some((seq, name)) = source.next_record() else { break };
             let read = self.read_starts.len() - 1;
             let start = self.buf.len();
@@ -266,13 +267,13 @@ mod tests {
     }
 
     #[test]
-    fn fill_reads_up_to_max_bases_and_numbers_the_reads() {
+    fn fill_reads_up_to_min_bases_and_numbers_the_reads() {
         let seqs: Vec<Vec<u8>> = (0..10).map(|i| crate::util::gen_random_dna_string(10 + 7 * i, i as u64)).collect();
         let mut stream = VecSeqStream::new(&seqs);
         let mut batch = QueryBatch::new();
         let mut read = 0;
         let mut n_batches = 0;
-        while batch.fill(&mut stream, 40, 1000, 0, 5) {
+        while batch.fill(&mut stream, 40, 0, 1000, 0, 5) {
             assert_eq!(batch.first_read(), read);
             assert!(batch.n_bases() >= 40 || batch.next_first_read() == seqs.len());
             // Without the last read, fewer than 40 bases: the batch ends with the read that brings it to 40
@@ -290,9 +291,34 @@ mod tests {
 
         let mut named = NamedReads(seqs.iter().enumerate().map(|(i, s)| (s.clone(), format!("read{}", i).into_bytes())).collect(), 0);
         let mut batch = QueryBatch::starting_at(0);
-        assert!(batch.fill_with_names(&mut named, 1000, 1000, 0, 5));
+        assert!(batch.fill_with_names(&mut named, 1000, 0, 1000, 0, 5));
         assert_eq!(batch.n_reads(), seqs.len());
         assert_eq!(batch.name(3), Some(b"read3".as_slice()));
+    }
+
+    // A batch has at least min_bases bases and at least min_pieces pieces (but for the last one),
+    // and ends with the read that reaches both.
+    #[test]
+    fn fill_reads_up_to_min_pieces() {
+        let k = 5;
+        // Short reads (one piece each) and long ones (several pieces of 50)
+        let seqs: Vec<Vec<u8>> = (0..40).map(|i| crate::util::gen_random_dna_string(if i % 4 == 0 { 400 } else { 30 }, 100 + i as u64)).collect();
+        for (min_bases, min_pieces) in [(10, 8), (1000, 3), (100, 20)] {
+            let mut stream = VecSeqStream::new(&seqs);
+            let mut batch = QueryBatch::new();
+            let mut read = 0;
+            while batch.fill(&mut stream, min_bases, min_pieces, 50, 0, k) {
+                read += batch.n_reads();
+                if read < seqs.len() {
+                    assert!(batch.n_bases() >= min_bases && batch.pieces().len() >= min_pieces, "min_bases {} min_pieces {}", min_bases, min_pieces);
+                    // Without its last read, the batch would miss one of the two
+                    let last = batch.read(batch.n_reads() - 1).len();
+                    let last_pieces = cut_into_pieces(last, 50, 0, k).len();
+                    assert!(batch.n_bases() - last < min_bases || batch.pieces().len() - last_pieces < min_pieces);
+                }
+            }
+            assert_eq!(read, seqs.len());
+        }
     }
 
     // The searches on the pieces, joined back, equal the searches on the whole reads.
@@ -317,7 +343,7 @@ mod tests {
             let mut stream = VecSeqStream::new(&reads);
             let mut batch = QueryBatch::new();
             let (mut got_lookup, mut got_ms) = (Vec::new(), Vec::new());
-            while batch.fill(&mut stream, 1000, piece_len, min_tail, k) {
+            while batch.fill(&mut stream, 1000, 4, piece_len, min_tail, k) {
                 let pieces = batch.pieces();
                 got_lookup.extend(batch.kmer_results_to_reads(lookup.streaming_search(&pieces)));
                 got_ms.extend(batch.position_results_to_reads(ms.matching_statistics_batched(&pieces)));
