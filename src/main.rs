@@ -383,10 +383,10 @@ fn build_command(matches: &clap::ArgMatches){
         let mut sufgroups_outfile = out_prefix.clone().into_os_string().into_string().unwrap(); // See comment on sbwt_outfile above
         sufgroups_outfile.push_str(".sufgroups");
         let mut sufgroups_out = std::io::BufWriter::new(std::fs::File::create(&sufgroups_outfile).unwrap());
-        log::info!("Suffix group marks output file: {}", sufgroups_outfile);
+        log::info!("Suffix-group bit vector output file: {}", sufgroups_outfile);
 
         let sufgroups_bytes = sufgroups.serialize(&mut sufgroups_out).unwrap();
-        log::info!("Wrote suffix group marks: {} bytes ({:.2} bits / k-mer)", sufgroups_bytes, sufgroups_bytes as f64 * 8.0 / sbwt_kmers as f64);
+        log::info!("Wrote the suffix-group bit vector: {} bytes ({:.2} bits / k-mer)", sufgroups_bytes, sufgroups_bytes as f64 * 8.0 / sbwt_kmers as f64);
     }
 }
 
@@ -539,7 +539,7 @@ fn build_sufgroups_command(matches: &clap::ArgMatches) {
         }
     };
 
-    log::info!("The suffix group marks will be saved to {}", outfile.display());
+    log::info!("The suffix-group bit vector will be saved to {}", outfile.display());
 
     let mut out = BufWriter::new(File::create(&outfile).unwrap());
 
@@ -561,11 +561,11 @@ fn compute_sufgroups(index: &SbwtIndexVariant, indexfile: &std::path::Path, n_th
     let lcs_path = default_lcs_path(indexfile);
     let sufgroups = match std::fs::File::open(&lcs_path) {
         Ok(f) => {
-            log::info!("Computing the suffix group marks from the LCS array at {}, read as a stream", lcs_path.display());
+            log::info!("Computing the suffix-group bit vector from the LCS array at {}, read as a stream", lcs_path.display());
             Sufgroups::from_lcs_reader(&mut std::io::BufReader::new(f), index.k()).unwrap()
         }
         Err(_) => {
-            log::info!("No LCS array found at {} -> computing the suffix group marks from the SBWT", lcs_path.display());
+            log::info!("No LCS array found at {} -> computing the suffix-group bit vector from the SBWT", lcs_path.display());
             match index {
                 SbwtIndexVariant::SubsetMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
                 SbwtIndexVariant::SubsetCorrectionSets(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
@@ -597,7 +597,7 @@ const QUERY_MIN_TAIL: usize = 100;
 fn lookup_query_batched<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: Option<&Sufgroups>, lcs: Option<&LcsArray>, queryfile: &std::path::Path, outfile: Option<&std::path::Path>, membership_only: bool, both_orientations: bool) {
     log::info!("k = {}, precalc length = {}, # kmers = {}, # sbwt sets = {}", sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
     match (sufgroups, lcs) {
-        (Some(_), _) => log::info!("Searching with the suffix group marks, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
+        (Some(_), _) => log::info!("Searching with the suffix-group bit vector, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
         (None, Some(_)) => log::info!("Searching with the matching statistics and the LCS array, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
         (None, None) => log::info!("Searching each k-mer from scratch, in query batches of at least {} bases and {} pieces (long reads in pieces of {} bases)", QUERY_BATCH_BASES, QUERY_BATCH_PIECES, QUERY_PIECE_LEN),
     }
@@ -717,7 +717,7 @@ fn lookup_query_command(matches: &clap::ArgMatches){
     //    suffix group marks converted from index.lcs if it exists, else each k-mer from scratch, batched.
     let sufgroups = if let Some(f) = sufgroups_filename {
         if let Some(lcs_f) = lcs_filename {
-            log::warn!("Both --sufgroups-file and --lcs-file given -> the batched search with the suffix group marks; the LCS array {} is not used", lcs_f.display());
+            log::warn!("Both --sufgroups-file and --lcs-file given -> the batched search with the suffix-group bit vector; the LCS array {} is not used", lcs_f.display());
         }
         Some(load_sufgroups_for_lookup(f, &index))
     } else if let Some(f) = lcs_filename {
@@ -735,13 +735,13 @@ fn lookup_query_command(matches: &clap::ArgMatches){
         let sufgroups_path = indexfile.with_extension("sufgroups");
         let lcs_path = default_lcs_path(indexfile);
         if sufgroups_path.exists() {
-            log::info!("Found the suffix group marks at {} (use --sufgroups-file to change)", sufgroups_path.display());
+            log::info!("Found the suffix-group bit vector at {} (use --sufgroups-file to change)", sufgroups_path.display());
             Some(load_sufgroups_for_lookup(&sufgroups_path, &index))
         } else if lcs_path.exists() {
-            log::info!("No suffix group marks at {}, but found the LCS array at {} -> converting it to suffix group marks for the batched search (use --lcs-file for the batched matching statistics with the LCS array; sbwt build-sufgroups writes the marks to a file)", sufgroups_path.display(), lcs_path.display());
+            log::info!("No suffix-group bit vector at {}, but found the LCS array at {} -> converting it to the suffix-group bit vector for the batched search (use --lcs-file for the batched matching statistics with the LCS array; sbwt build-sufgroups writes the BV to a file)", sufgroups_path.display(), lcs_path.display());
             Some(Sufgroups::from_lcs_reader(&mut std::io::BufReader::new(File::open(&lcs_path).unwrap()), index.k()).unwrap())
         } else {
-            log::info!("No suffix group marks at {} and no LCS array at {} -> searching each k-mer from scratch (sbwt build-sufgroups writes the suffix group marks, for a faster search)", sufgroups_path.display(), lcs_path.display());
+            log::info!("No suffix-group bit vector at {} and no LCS array at {} -> searching each k-mer from scratch (sbwt build-sufgroups writes the suffix-group bit vector, for a faster search)", sufgroups_path.display(), lcs_path.display());
             None
         }
     };
@@ -758,13 +758,13 @@ fn lookup_query_command(matches: &clap::ArgMatches){
 // opened or does not match the index.
 fn load_sufgroups_for_lookup(path: &std::path::Path, index: &SbwtIndexVariant) -> Sufgroups {
     let f = File::open(path).unwrap_or_else(|_| {
-        eprintln!("Error: could not open the suffix group marks file {}", path.display());
+        eprintln!("Error: could not open the suffix-group bit vector file {}", path.display());
         std::process::exit(1);
     });
-    log::info!("Loading the suffix group marks from {}", path.display());
+    log::info!("Loading the suffix-group bit vector from {}", path.display());
     let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(f)).unwrap();
     if sufgroups.len() != index.n_sets() {
-        eprintln!("Error: the suffix group marks in {} are for {} SBWT sets, but the index has {}", path.display(), sufgroups.len(), index.n_sets());
+        eprintln!("Error: the suffix-group bit vector in {} is for {} SBWT sets, but the index has {}", path.display(), sufgroups.len(), index.n_sets());
         std::process::exit(1);
     }
     sufgroups
@@ -883,7 +883,7 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
     };
     let support = if let Some(f) = sufgroups_filename {
         if let Some(lcs_f) = lcs_filename {
-            log::warn!("Both --sufgroups-file and --lcs-file given -> the suffix group marks; the LCS array {} is not used", lcs_f.display());
+            log::warn!("Both --sufgroups-file and --lcs-file given -> the suffix-group bit vector; the LCS array {} is not used", lcs_f.display());
         }
         MsSupport::Sufgroups(load_sufgroups_for_lookup(f, &index))
     } else if let Some(f) = lcs_filename {
@@ -901,15 +901,15 @@ fn matching_statistics_command(matches: &clap::ArgMatches){
         let lcs_path = default_lcs_path(indexfile);
         let sufgroups_path = indexfile.with_extension("sufgroups");
         if let Some(lcs) = load_lcs(&lcs_path) {
-            log::info!("Loading LCS array from default filename {} (use --lcs-file to change, or --sufgroups-file for the suffix group marks)", lcs_path.display());
+            log::info!("Loading LCS array from default filename {} (use --lcs-file to change, or --sufgroups-file for the suffix-group bit vector)", lcs_path.display());
             MsSupport::Lcs(lcs)
         } else if sufgroups_path.exists() {
-            log::info!("No LCS array at {} -> the suffix group marks at {} (use --sufgroups-file to change)", lcs_path.display(), sufgroups_path.display());
+            log::info!("No LCS array at {} -> the suffix-group bit vector at {} (use --sufgroups-file to change)", lcs_path.display(), sufgroups_path.display());
             MsSupport::Sufgroups(load_sufgroups_for_lookup(&sufgroups_path, &index))
         } else {
-            log::info!("No LCS array at {} and no suffix group marks at {} -> computing the suffix group marks", lcs_path.display(), sufgroups_path.display());
+            log::info!("No LCS array at {} and no suffix-group bit vector at {} -> computing the suffix-group bit vector", lcs_path.display(), sufgroups_path.display());
             let sufgroups = compute_sufgroups(&index, indexfile, n_threads, false);
-            log::info!("Saving the suffix group marks to {}", sufgroups_path.display());
+            log::info!("Saving the suffix-group bit vector to {}", sufgroups_path.display());
             let mut out = BufWriter::new(File::create(&sufgroups_path).unwrap());
             let n_bytes = sufgroups.serialize(&mut out).unwrap();
             out.flush().unwrap();
@@ -1427,13 +1427,13 @@ fn check_rev_comp_command(matches: &clap::ArgMatches) {
         let path = indexfile.with_extension("sufgroups");
         let loaded = path.exists();
         let sufgroups = if loaded {
-            log::info!("Loading the suffix group marks from {}", path.display());
+            log::info!("Loading the suffix-group bit vector from {}", path.display());
             let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&path).unwrap())).unwrap();
-            assert_eq!(sufgroups.len(), index.n_sets(), "the suffix group marks in {} do not belong to the index", path.display());
+            assert_eq!(sufgroups.len(), index.n_sets(), "the suffix-group bit vector in {} does not belong to the index", path.display());
             sufgroups
         } else {
             let sufgroups = compute_sufgroups(&index, indexfile, n_threads, false);
-            log::info!("Saving the suffix group marks to {}", path.display());
+            log::info!("Saving the suffix-group bit vector to {}", path.display());
             let mut out = BufWriter::new(File::create(&path).unwrap());
             let n_bytes = sufgroups.serialize(&mut out).unwrap();
             out.flush().unwrap();
@@ -1451,7 +1451,7 @@ fn check_rev_comp_command(matches: &clap::ArgMatches) {
     } else {
         index.find_rev_comp_property(n_threads, sufgroups.as_ref())
     };
-    println!("property: {:?}, recorded: {:?}, k-mers: {}, seconds: {:.1} (of which the suffix group marks {:.1})", property, recorded, index.n_kmers(), start.elapsed().as_secs_f64(), sufgroups_s);
+    println!("property: {:?}, recorded: {:?}, k-mers: {}, seconds: {:.1} (of which the suffix-group bit vector {:.1})", property, recorded, index.n_kmers(), start.elapsed().as_secs_f64(), sufgroups_s);
     if recorded != RevCompProperty::Unknown && recorded != property {
         log::warn!("The index is recorded as {:?}, but its k-mers are {:?}", recorded, property);
     }
@@ -1632,15 +1632,15 @@ fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + S
     let sufgroups_path = indexfile.with_extension("sufgroups");
     let lcs_path = default_lcs_path(indexfile);
     let sufgroups = if sufgroups_path.exists() {
-        log::info!("Using the suffix group marks at {}", sufgroups_path.display());
+        log::info!("Using the suffix-group bit vector at {}", sufgroups_path.display());
         let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&sufgroups_path).unwrap())).unwrap();
-        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks in {} do not belong to the index", sufgroups_path.display());
+        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector in {} does not belong to the index", sufgroups_path.display());
         Some(sufgroups)
     } else if lcs_path.exists() {
-        log::info!("Computing the suffix group marks from the LCS array at {}", lcs_path.display());
+        log::info!("Computing the suffix-group bit vector from the LCS array at {}", lcs_path.display());
         Some(Sufgroups::from_lcs_reader(&mut std::io::BufReader::new(File::open(&lcs_path).unwrap()), k).unwrap())
     } else {
-        log::info!("No suffix group marks or LCS array next to the index: computing the suffix group marks from the index");
+        log::info!("No suffix-group bit vector or LCS array next to the index: computing the suffix-group bit vector from the index");
         None
     };
 
@@ -1674,7 +1674,7 @@ fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + S
     if let Some(sufgroups) = sufgroups {
         let path = path_with(out_prefix, ".sufgroups");
         let n = sufgroups.serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
-        log::info!("Wrote suffix group marks to {}: {} bytes", path.display(), n);
+        log::info!("Wrote the suffix-group bit vector to {}: {} bytes", path.display(), n);
     }
 
     // Report
@@ -1765,7 +1765,7 @@ fn build_subcommand() -> clap::Command {
             .action(clap::ArgAction::SetTrue)
         )
         .arg(clap::Arg::new("build-sufgroups")
-            .help("Also build the (k-1)-suffix group marks (1 bit per SBWT node), in the format of the suffix group marks of Themisto 2")
+            .help("Also build the (k-1)-suffix-group bit vector (BV, 1 bit per SBWT node), in the format of the suffix-group bit vector of Themisto 2")
             .long("build-sufgroups")
             .action(clap::ArgAction::SetTrue)
         )
@@ -1873,7 +1873,7 @@ fn main() {
         )
         .subcommand(clap::Command::new("build-sufgroups")
             .arg_required_else_help(true)
-            .about("Build the (k-1)-suffix group marks given an existing SBWT, from the LCS array next to it (index.lcs) if there is one, otherwise from the SBWT. The suffix group marks are in the format of the suffix group marks of Themisto 2. Note that it's also possible to build the SBWT and the marks at the same time with the build-command.")
+            .about("Build the (k-1)-suffix-group bit vector (BV) given an existing SBWT, from the LCS array next to it (index.lcs) if there is one, otherwise from the SBWT. The BV is in the format of the suffix-group bit vector of Themisto 2. Note that it's also possible to build the SBWT and the BV at the same time with the build-command.")
             .arg(clap::Arg::new("index")
                 .help("SBWT index file")
                 .short('i')
@@ -1893,7 +1893,7 @@ fn main() {
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("low-ram")
-                .help("When computing the suffix group marks from the SBWT: less peak RAM at the expense of slower running time.")
+                .help("When computing the suffix-group bit vector from the SBWT: less peak RAM at the expense of slower running time.")
                 .long("low-ram")
                 .action(clap::ArgAction::SetTrue)
             )
@@ -1937,7 +1937,7 @@ fn main() {
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("lcs-file")
-                .help("LCS file (default: if index is at index.sbwt, looks at index.lcs). Given with this option, the k-mers are searched with the batched matching statistics and the LCS array (in both orientations with --both-orientations or a one-orientation index); found at the default path, the LCS array is converted to suffix group marks for the batched search.")
+                .help("LCS file (default: if index is at index.sbwt, looks at index.lcs). Given with this option, the k-mers are searched with the batched matching statistics and the LCS array (in both orientations with --both-orientations or a one-orientation index); found at the default path, the LCS array is converted to the suffix-group bit vector for the batched search.")
                 .short('l')
                 .long("lcs-file")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
@@ -1972,7 +1972,7 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("sufgroups-file")
-                .help("Suffix group marks file (default: if index is at index.sbwt, looks at index.sufgroups). With the suffix group marks, the k-mers are searched in batches of reads, without the LCS array. If no marks are found but index.lcs exists, the marks are made from the LCS array.")
+                .help("Suffix-group bit vector (BV) file (default: if index is at index.sbwt, looks at index.sufgroups). With the BV, the k-mers are searched in batches of reads, without the LCS array. If no BV is found but index.lcs exists, the BV is made from the LCS array.")
                 .long("sufgroups-file")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
@@ -1999,7 +1999,7 @@ fn main() {
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("sufgroups-file")
-                .help("Compute the matching statistics with the (k-1)-suffix group marks from this file (from sbwt build-sufgroups) instead of the LCS array. Without --lcs-file and --sufgroups-file: the LCS array at index.lcs if it exists, else the marks at index.sufgroups, else the marks are computed from the index and saved there. Not for a one-orientation index yet.")
+                .help("Compute the matching statistics with the (k-1)-suffix-group bit vector (BV) from this file (from sbwt build-sufgroups) instead of the LCS array. Without --lcs-file and --sufgroups-file: the LCS array at index.lcs if it exists, else the BV at index.sufgroups, else the BV is computed from the index and saved there. Not for a one-orientation index yet.")
                 .long("sufgroups-file")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
@@ -2204,7 +2204,7 @@ fn main() {
             )
         )
         .subcommand(clap::Command::new("remove-revcomp")
-            .about("Build an index with one orientation of every k-mer pair from an existing index, without the original data: of every k-mer x whose reverse complement is in the index too, one of the two is kept (half the k-mers for an index built with --add-revcomp); k-mers whose reverse complement is not in the index are kept. The result is a one-orientation index, searched in both orientations. Works on the unitigs of the index, which are oriented so that neighbouring ones link up. Uses the suffix group marks (index.sufgroups) or the LCS array (index.lcs) next to the index if there is one. If nothing can be removed, the index is written marked as a one-orientation index (or, if it is marked already, nothing is written). An index marked as a one-orientation index is not checked again.")
+            .about("Build an index with one orientation of every k-mer pair from an existing index, without the original data: of every k-mer x whose reverse complement is in the index too, one of the two is kept (half the k-mers for an index built with --add-revcomp); k-mers whose reverse complement is not in the index are kept. The result is a one-orientation index, searched in both orientations. Works on the unitigs of the index, which are oriented so that neighbouring ones link up. Uses the suffix-group bit vector (BV, index.sufgroups) or the LCS array (index.lcs) next to the index if there is one. If nothing can be removed, the index is written marked as a one-orientation index (or, if it is marked already, nothing is written). An index marked as a one-orientation index is not checked again.")
             .arg_required_else_help(true)
             .arg(clap::Arg::new("index")
                 .help("SBWT index file")
@@ -2246,7 +2246,7 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("build-sufgroups")
-                .help("Also build the (k-1)-suffix group marks of the new index")
+                .help("Also build the (k-1)-suffix-group bit vector (BV) of the new index")
                 .long("build-sufgroups")
                 .action(clap::ArgAction::SetTrue)
             )
@@ -2268,7 +2268,7 @@ fn main() {
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("no-sufgroups")
-                .help("Check without the suffix group marks. By default, an index that has a k-mer with its reverse complement is checked with the suffix group marks from <index>.sufgroups, which are computed and saved there if that file does not exist")
+                .help("Check without the suffix-group bit vector (BV). By default, an index that has a k-mer with its reverse complement is checked with the BV from <index>.sufgroups, which is computed and saved there if that file does not exist")
                 .long("no-sufgroups")
                 .action(clap::ArgAction::SetTrue)
             )
@@ -2605,7 +2605,7 @@ mod tests {
     use super::*;
 
     // lookup_with_lcs gives the ranks of SbwtIndex::lookup_kmers, forward only and in both
-    // orientations, on a one-orientation index and on one built forward only, for reads from the
+    // orientations on an index built forward only, in both orientations on a one-orientation index, for reads from the
     // input in both orientations, random reads and reads with an N.
     #[test]
     fn lookup_with_lcs_matches_lookup_kmers() {
@@ -2634,6 +2634,10 @@ mod tests {
                 let (index, lcs) = sbwt::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(one_orientation).build_lcs(true).run();
                 let lcs = lcs.unwrap();
                 for both in [false, true] {
+                    // A one-orientation index is searched in both orientations only (forward only, lookup_ranks refuses it)
+                    if one_orientation && !both {
+                        continue;
+                    }
                     assert_eq!(lookup_with_lcs(&index, &lcs, &queries, both), index.lookup_kmers(&queries, both), "k {} one-orientation {} both {}", k, one_orientation, both);
                 }
             }

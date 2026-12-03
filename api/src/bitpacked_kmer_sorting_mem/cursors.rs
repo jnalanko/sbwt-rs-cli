@@ -145,7 +145,7 @@ pub fn build_lcs_and_sufgroups<const B: usize>(
     assert!(k < u16::MAX as usize);
     //assert!(kmers.len() > 0);
 
-    log::info!("Computing{}{}", if build_lcs { " LCS values" } else { "" }, if build_sufgroups { " suffix group marks" } else { "" });
+    log::info!("Computing{}{}", if build_lcs { " LCS values" } else { "" }, if build_sufgroups { " suffix-group bit vector" } else { "" });
 
     let full_slice = KmerDummyMergeSlice::new(dummies, kmers, 0..(kmers.len()+dummies.len()), k);
 

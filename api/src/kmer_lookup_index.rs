@@ -28,7 +28,7 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint: a
     /// one-orientation index, searched in both orientations).
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
-        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
+        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector does not belong to the SBWT");
         let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
         KmerLookupIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
     }

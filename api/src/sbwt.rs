@@ -994,7 +994,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         use std::sync::atomic::AtomicBool;
         const CHECK_FLUSH_CHARS: usize = 1 << 20;
         if let Some(sufgroups) = sufgroups {
-            assert_eq!(sufgroups.len(), self.n_sets(), "the suffix group marks do not belong to the index");
+            assert_eq!(sufgroups.len(), self.n_sets(), "the suffix-group bit vector does not belong to the index");
         }
         let k = self.k;
         let shared = CheckShared { stop_at: stop, stop: AtomicBool::new(false), present_seen: AtomicBool::new(false), absent_seen: AtomicBool::new(false), sufgroups };
@@ -1641,7 +1641,11 @@ impl CheckState {
 // path to the current node, the pending branches as (node, length of the path to its parent, edge
 // character)), the current piece [start, end) of the path and the sets of its k-mers, the k-mers
 // visited, and the caller's state.
+// Aligned to 128 bytes so that each thread's worker is on cache lines of its own (two lines, for the
+// adjacent-line prefetcher): the workers are next to each other in one Vec, and each thread writes
+// its own for every k-mer (check-rev-comp 34% slower without it, HumGut2 k = 31, 32 threads).
 #[derive(Default)]
+#[repr(align(128))]
 struct WalkWorker<T> {
     path: Vec<u8>,
     stack: Vec<(usize, usize, u8)>,
@@ -2196,8 +2200,8 @@ mod tests {
                         let counts = sbwt.count_reverse_complements(n_threads, None);
                         // The same counts with the suffix group marks (first_present may be another k-mer)
                         let with_marks = sbwt.count_reverse_complements(n_threads, Some(&sufgroups));
-                        assert_eq!(with_marks, RevCompCounts { first_present: with_marks.first_present.clone(), ..counts.clone() }, "{} (with the suffix group marks)", what);
-                        assert_eq!(with_marks.first_present.is_some(), counts.first_present.is_some(), "{} (with the suffix group marks)", what);
+                        assert_eq!(with_marks, RevCompCounts { first_present: with_marks.first_present.clone(), ..counts.clone() }, "{} (with the suffix-group bit vector)", what);
+                        assert_eq!(with_marks.first_present.is_some(), counts.first_present.is_some(), "{} (with the suffix-group bit vector)", what);
                         assert_eq!(counts.n_kmers_checked, sbwt.n_kmers(), "{}", what);
                         assert_eq!(counts.n_rc_present, present.len(), "{}", what);
                         assert_eq!(counts.n_palindromes, palindromes, "{}", what);
@@ -2208,7 +2212,7 @@ mod tests {
                             assert!(present.is_empty(), "{}", what);
                         }
                         assert_eq!(sbwt.find_rev_comp_property(n_threads, None), expected_property, "{}", what);
-                        assert_eq!(sbwt.find_rev_comp_property(n_threads, Some(&sufgroups)), expected_property, "{} (with the suffix group marks)", what);
+                        assert_eq!(sbwt.find_rev_comp_property(n_threads, Some(&sufgroups)), expected_property, "{} (with the suffix-group bit vector)", what);
                         match sbwt.check_one_orientation(n_threads) {
                             Ok(()) => assert!(present.is_empty(), "{}", what),
                             Err(_) => assert!(!present.is_empty(), "{}", what),

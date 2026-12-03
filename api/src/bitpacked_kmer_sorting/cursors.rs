@@ -374,7 +374,7 @@ pub fn build_lcs_and_sufgroups_disk<const B: usize>(
 
     let n = n_kmers + n_dummies;
 
-    log::info!("Computing{}{}", if build_lcs { " LCS values" } else { "" }, if build_sufgroups { " suffix group marks" } else { "" });
+    log::info!("Computing{}{}", if build_lcs { " LCS values" } else { "" }, if build_sufgroups { " suffix-group bit vector" } else { "" });
 
     // Compress into log(k) bits per element
     let bitwidth = 64 - (k as u64 - 1).leading_zeros();

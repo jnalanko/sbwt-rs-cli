@@ -54,7 +54,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// [MatchingStatisticsBvIndex::canonical] is taken from [SbwtIndex::rev_comp_property]
     /// (Disjoint). Panics if the suffix group marks do not have one mark per node of the SBWT.
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
-        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks do not belong to the SBWT");
+        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector does not belong to the SBWT");
         let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
         MatchingStatisticsBvIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
     }
