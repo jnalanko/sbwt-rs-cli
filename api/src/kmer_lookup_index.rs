@@ -268,8 +268,8 @@ impl Sufgroups {
 }
 
 // What a slot of restart_kmers_queued_fskip is doing. The phase decides how the result of the
-// slot's pending continuation or search from scratch is used (see FskipQueue::handle), and which
-// of the windows of FskipQueue (`s`, `t`, `w`, ...) it is about.
+// slot's pending continuation or search from scratch is used (see the macro `handle`), and which
+// of the windows (`s_`, `t_`, `w_`, ...) it is about.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FskipPhase {
     // A continuation or search from scratch of window `s` (the forward run).
@@ -287,6 +287,12 @@ enum FskipPhase {
     BackCont,
 }
 
+// For the tests: how often `handle` in restart_kmers_queued_fskip took each step: the results in
+// the phases Run, Probe, Back (not found), BackGallop, BackBisect and BackCont (indexes as in
+// FskipPhase), a window found in Back (6), and a gap found in a run by the continuations (7).
+#[cfg(test)]
+static FSKIP_STEPS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+
 // The restart search with the look-ahead skip (fskip), for an index with both orientations of its
 // k-mers, over many reads at once. Calls `on_kmer(r, s, x)` for every window (k-mer) s of read r
 // that is in the index, with its colex rank x; the windows are reported in no particular order,
@@ -303,12 +309,15 @@ enum FskipPhase {
 // starts a gallop to the left end of its run of found windows (probes at growing distances, then
 // a bisection), and the run is then covered by continuations instead of searches from scratch.
 //
-// Many reads at once. SLOTS slots each hold one read and its state (in FskipQueue, one array per
-// field), and bit masks with one bit per slot tell which slots hold a read, continue, retry from
-// the suffix group, wait for a search from scratch, or search from scratch in their run. A slot that has
+// Many reads at once. SLOTS slots each hold one read and its state, in arrays indexed by slot
+// (`s_`, `phase`, `prev_kmer`, ...) and in bit masks with one bit per slot: `active` (holds a
+// read), `cont` (its next step is a continuation), `group` (that continuation is retried from the
+// suffix group), `waiting` (a search from scratch is queued) and `run_search`. A slot that has
 // finished its read takes the next one. The steps of a slot from one state to the next are the
-// methods of FskipQueue (`run_from`, `probe_from`, `start_gallop`, ...; `handle` decides what a
-// result means). The main loop alternates two steps until no slot holds a read:
+// macros below (`run_from`, `probe_from`, `start_gallop`, ...; `handle` decides what a result
+// means): macros rather than closures or methods, because they change many of these local
+// variables and call each other, and measured faster than the same steps as methods of a struct.
+// The main loop alternates two steps until no slot holds a read:
 // - a continuation round: one continuation for every slot that has one, all independent of each
 //   other, so that their memory accesses overlap (and each prefetches the memory of its next one);
 // - the searches from scratch: when WAVE are queued, they go out as one wave
@@ -321,7 +330,7 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
     sbwt: &SbwtIndex<SS>,
     marks: &Sufgroups,
     reads: &'a [R],
-    on_kmer: impl FnMut(usize, usize, usize),
+    mut on_kmer: impl FnMut(usize, usize, usize),
 ) {
     assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     let (n, k) = (sbwt.n_sets(), sbwt.k());
@@ -329,437 +338,414 @@ fn restart_kmers_queued_fskip<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
     let p = table.prefix_length;
     assert!(p <= k, "the prefix lookup table is longer than k");
     let extend = |I: &Range<usize>, c: usize| sbwt.lf_step(I.start, c)..sbwt.lf_step(I.end, c);
-    let mut queue = FskipQueue::<SS, R, _, SLOTS>::new(sbwt, reads, on_kmer);
+
+    // The state of each slot: its read (and the read's index in `reads`) and what it is doing
+    let mut read_of = [0_usize; SLOTS];
+    let mut slot_read: [&'a [u8]; SLOTS] = [&[]; SLOTS];
+    let mut phase = [FskipPhase::Run; SLOTS];
+    let mut s_ = [0_usize; SLOTS]; // Run: current window
+    let mut lo_ = [0_usize; SLOTS]; // Probe/Back: first undecided window
+    let mut t_ = [0_usize; SLOTS]; // Probe: look-ahead window
+    let mut w_ = [0_usize; SLOTS]; // Back: current window
+    let mut resume_x: [Option<usize>; SLOTS] = [None; SLOTS]; // Back: continue from the found probe t, ...
+    let mut resume_run = [false; SLOTS]; // ... or search t + 1 from scratch (after a targeted probe), or look ahead from t + 1
+    let mut targeted = [false; SLOTS]; // Probe: of the last window over the base of a failed continuation
+    let mut run_search = 0_u64; // Run: the pending step is a search from scratch (not a continuation)
+    let mut l_est = [15.min(k); SLOTS]; // The length at which the slot's last search failed (where to look ahead)
+    let mut prev_kmer = [0_usize; SLOTS]; // The colex rank of the k-mer the next continuation starts from
+    let mut active = 0_u64; // Slots that hold a read
+    let mut cont = 0_u64; // Slots whose next step is a continuation
+    let mut group = 0_u64; // Slots whose continuation from the k-mer failed: retried from its suffix group
+    let mut waiting = 0_u64; // Slots with a search from scratch queued, of window search_win[q] ...
+    let mut search_win = [0_usize; SLOTS];
+    let mut table_idx: [Option<usize>; SLOTS] = [None; SLOTS]; // ... starting from this entry of the lookup table
+    let mut next_read = 0; // The next read of `reads` to give to a slot
+    // The left gallop: the found window whose run is looked for and its rank, the first window
+    // of the run found so far and its rank, the first window not known absent left of it, the
+    // rightmost failed probe and its length, and the ranges left by a gap in a run.
+    let mut bf_w = [0_usize; SLOTS];
+    let mut bf_x = [0_usize; SLOTS];
+    let mut run_s = [0_usize; SLOTS];
+    let mut run_s_x = [0_usize; SLOTS];
+    let mut left = [0_usize; SLOTS];
+    let mut gd = [0_usize; SLOTS];
+    let mut absent: [Option<(usize, usize)>; SLOTS] = [None; SLOTS];
+    let mut pending: [Vec<(usize, usize)>; SLOTS] = std::array::from_fn(|_| Vec::new());
+
+    // The steps of a slot q from one state to the next.
+    // Slot q queues the search of window win from scratch (and prefetches its lookup table entry).
+    macro_rules! enqueue {
+        ($q:expr, $win:expr) => {
+            let (q, win): (usize, usize) = ($q, $win);
+            waiting |= 1 << q;
+            run_search |= 1 << q;
+            search_win[q] = win;
+            if p > 0 {
+                table_idx[q] = table_index(slot_read[q], win, p);
+                if let Some(idx) = table_idx[q] {
+                    crate::util::prefetch_read(table.ranges.as_ptr().wrapping_add(idx));
+                }
+            }
+        };
+    }
+    // Slot q takes the next read of at least k characters (and queues the search of its first
+    // window), or becomes empty if there is none.
+    macro_rules! load {
+        ($q:expr) => {
+            let q: usize = $q;
+            while next_read < reads.len() && reads[next_read].as_ref().len() < k {
+                next_read += 1;
+            }
+            if next_read < reads.len() {
+                (read_of[q], slot_read[q], s_[q], phase[q], l_est[q]) = (next_read, reads[next_read].as_ref(), 0, FskipPhase::Run, 15.min(k));
+                pending[q].clear();
+                next_read += 1;
+                active |= 1 << q;
+                enqueue!(q, 0);
+            } else {
+                active &= !(1 << q);
+            }
+        };
+    }
+    // Slot q continues its run at window s from k-mer x (or loads the next read after the last window).
+    macro_rules! run_from {
+        ($q:expr, $s:expr, $x:expr) => {
+            let (q, s, x): (usize, usize, usize) = ($q, $s, $x);
+            if s == slot_read[q].len() - k + 1 {
+                load!(q);
+            } else {
+                (phase[q], s_[q], prev_kmer[q]) = (FskipPhase::Run, s, x);
+                cont |= 1 << q;
+                run_search &= !(1 << q);
+                let c = ACGT_TO_0123[slot_read[q][s + k - 1] as usize];
+                if c < 4 {
+                    sbwt.prefetch_lf_step_interval(&(x..x + 1), c as usize);
+                }
+            }
+        };
+    }
+    // Slot q searches window s from scratch in its run (or loads the next read after the last window).
+    macro_rules! run_search_at {
+        ($q:expr, $s:expr) => {
+            let (q, s): (usize, usize) = ($q, $s);
+            if s == slot_read[q].len() - k + 1 {
+                load!(q);
+            } else {
+                (phase[q], s_[q]) = (FskipPhase::Run, s);
+                enqueue!(q, s);
+            }
+        };
+    }
+    // Slot q looks ahead from the undecided window lo (or loads the next read if there is none).
+    macro_rules! probe_from {
+        ($q:expr, $lo:expr) => {
+            let (q, lo): (usize, usize) = ($q, $lo);
+            let m = slot_read[q].len() - k + 1;
+            if lo >= m {
+                load!(q);
+            } else {
+                let t = (lo + k.saturating_sub(l_est[q]).max(1)).min(m - 1);
+                (phase[q], lo_[q], t_[q], targeted[q]) = (FskipPhase::Probe, lo, t, false);
+                enqueue!(q, t);
+            }
+        };
+    }
+    // Slot q ends a right-to-left pass: continues from the found probe, or looks ahead after it.
+    macro_rules! end_back {
+        ($q:expr) => {
+            let q: usize = $q;
+            match resume_x[q] {
+                Some(x) => {
+                    run_from!(q, t_[q] + 1, x);
+                }
+                None if resume_run[q] => {
+                    run_search_at!(q, t_[q] + 1);
+                }
+                None => {
+                    probe_from!(q, t_[q] + 1);
+                }
+            }
+        };
+    }
+    // The range lo_..= of the right-to-left pass of slot q is decided: the next range left by a
+    // gap, or the end of the pass.
+    macro_rules! back_range_done {
+        ($q:expr) => {
+            let q: usize = $q;
+            match pending[q].pop() {
+                Some((lo, hi)) => {
+                    (phase[q], lo_[q], w_[q]) = (FskipPhase::Back, lo, hi);
+                    enqueue!(q, hi);
+                }
+                None => {
+                    end_back!(q);
+                }
+            }
+        };
+    }
+    // Slot q has decided the run ending at bf_w: the pass goes on left of the windows the failed
+    // probe next to it showed absent, or the range is done.
+    macro_rules! back_after_run {
+        ($q:expr) => {
+            let q: usize = $q;
+            let mut next = None;
+            if let Some((a, l)) = absent[q] {
+                l_est[q] = l;
+                let c = (a + l).saturating_sub(k);
+                if c > lo_[q] {
+                    next = Some(c - 1);
+                }
+            }
+            match next {
+                Some(w2) => {
+                    (phase[q], w_[q]) = (FskipPhase::Back, w2);
+                    enqueue!(q, w2);
+                }
+                None => {
+                    back_range_done!(q);
+                }
+            }
+        };
+    }
+    // The next bisection probe of slot q, or the continuations from the first window of the run.
+    macro_rules! back_bisect {
+        ($q:expr) => {
+            let q: usize = $q;
+            if left[q] < run_s[q] {
+                let mid = left[q] + (run_s[q] - left[q]) / 2;
+                (phase[q], w_[q]) = (FskipPhase::BackBisect, mid);
+                enqueue!(q, mid);
+            } else {
+                on_kmer(read_of[q], run_s[q], run_s_x[q]);
+                if run_s[q] + 1 < bf_w[q] {
+                    let (s, x) = (run_s[q] + 1, run_s_x[q]);
+                    (phase[q], s_[q], prev_kmer[q]) = (FskipPhase::BackCont, s, x);
+                    cont |= 1 << q;
+                    run_search &= !(1 << q);
+                    let c = ACGT_TO_0123[slot_read[q][s + k - 1] as usize];
+                    if c < 4 {
+                        sbwt.prefetch_lf_step_interval(&(x..x + 1), c as usize);
+                    }
+                } else {
+                    if run_s[q] < bf_w[q] {
+                        on_kmer(read_of[q], bf_w[q], bf_x[q]);
+                    }
+                    back_after_run!(q);
+                }
+            }
+        };
+    }
+    // The left gallop of slot q from the found window bf_w: the next probe, or the bisection.
+    macro_rules! back_gallop {
+        ($q:expr) => {
+            let q: usize = $q;
+            if bf_w[q] - lo_[q] >= gd[q] {
+                let probe = bf_w[q] - gd[q];
+                (phase[q], w_[q]) = (FskipPhase::BackGallop, probe);
+                enqueue!(q, probe);
+            } else {
+                left[q] = lo_[q];
+                back_bisect!(q);
+            }
+        };
+    }
+    // Slot q starts the left gallop from window w, found with rank x.
+    macro_rules! start_gallop {
+        ($q:expr, $w:expr, $x:expr) => {
+            let (q, w, x): (usize, usize, usize) = ($q, $w, $x);
+            (bf_w[q], bf_x[q], run_s[q], run_s_x[q], absent[q], gd[q]) = (w, x, w, x, None, 1);
+            back_gallop!(q);
+        };
+    }
+    // The result of the pending continuation or search of slot q (Err(l): the first l characters
+    // are in no k-mer; l = k for a failed continuation).
+    macro_rules! handle {
+        ($q:expr, $res:expr) => {
+            let (q, res): (usize, Result<usize, usize>) = ($q, $res);
+            #[cfg(test)]
+            FSKIP_STEPS[if phase[q] == FskipPhase::Back && res.is_ok() { 6 } else { phase[q] as usize }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match phase[q] {
+                FskipPhase::Run => match res {
+                    Ok(x) => {
+                        on_kmer(read_of[q], s_[q], x);
+                        run_from!(q, s_[q] + 1, x);
+                    }
+                    Err(l) => {
+                        let s = s_[q];
+                        let m = slot_read[q].len() - k + 1;
+                        if run_search & (1 << q) != 0 {
+                            // A failed search from scratch: a stretch not in the index.
+                            l_est[q] = l;
+                            probe_from!(q, s + 1);
+                        } else if s + 1 >= m {
+                            load!(q);
+                        } else {
+                            // A failed continuation: look ahead to the last window over its base.
+                            let t = (s + k - 1).min(m - 1);
+                            (phase[q], lo_[q], t_[q], targeted[q]) = (FskipPhase::Probe, s + 1, t, true);
+                            enqueue!(q, t);
+                        }
+                    }
+                },
+                FskipPhase::Probe => {
+                    let (lo, t) = (lo_[q], t_[q]);
+                    match res {
+                        Err(l) => {
+                            l_est[q] = l;
+                            let c = (t + l).saturating_sub(k);
+                            if c > lo {
+                                (phase[q], w_[q], resume_x[q], resume_run[q]) = (FskipPhase::Back, c - 1, None, targeted[q]);
+                                enqueue!(q, c - 1);
+                            } else if targeted[q] {
+                                run_search_at!(q, t + 1);
+                            } else {
+                                probe_from!(q, t + 1);
+                            }
+                        }
+                        Ok(x) => {
+                            if t > lo {
+                                resume_x[q] = Some(x);
+                                start_gallop!(q, t, x);
+                            } else {
+                                on_kmer(read_of[q], t, x);
+                                run_from!(q, t + 1, x);
+                            }
+                        }
+                    }
+                }
+                // A window found starts the gallop to the left end of its run.
+                FskipPhase::Back if res.is_ok() => {
+                    let (w, x) = (w_[q], res.unwrap());
+                    start_gallop!(q, w, x);
+                }
+                FskipPhase::BackGallop => match res {
+                    Ok(x) => {
+                        (run_s[q], run_s_x[q]) = (w_[q], x);
+                        gd[q] = 2 * gd[q] + 1;
+                        back_gallop!(q);
+                    }
+                    Err(l) => {
+                        (absent[q], left[q]) = (Some((w_[q], l)), w_[q] + 1);
+                        back_bisect!(q);
+                    }
+                },
+                FskipPhase::BackBisect => {
+                    match res {
+                        Ok(x) => (run_s[q], run_s_x[q]) = (w_[q], x),
+                        Err(l) => (absent[q], left[q]) = (Some((w_[q], l)), w_[q] + 1),
+                    }
+                    back_bisect!(q);
+                }
+                FskipPhase::BackCont => {
+                    let (s, w) = (s_[q], bf_w[q]);
+                    match res {
+                        Ok(x) => {
+                            on_kmer(read_of[q], s, x);
+                            if s + 1 == w {
+                                on_kmer(read_of[q], w, bf_x[q]);
+                                back_after_run!(q);
+                            } else {
+                                s_[q] = s + 1;
+                                prev_kmer[q] = x;
+                                cont |= 1 << q;
+                                let c = ACGT_TO_0123[slot_read[q][s + 1 + k - 1] as usize];
+                                if c < 4 {
+                                    sbwt.prefetch_lf_step_interval(&(x..x + 1), c as usize);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // A gap the probes missed: windows s + 1..w are decided later.
+                            if s + 1 < w {
+                                pending[q].push((s + 1, w - 1));
+                                #[cfg(test)]
+                                FSKIP_STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            on_kmer(read_of[q], w, bf_x[q]);
+                            back_after_run!(q);
+                        }
+                    }
+                }
+                // Not found: windows w + l - k..=w contain the first l characters of window w.
+                FskipPhase::Back => {
+                    let (lo, w) = (lo_[q], w_[q]);
+                    let l = res.unwrap_err();
+                    l_est[q] = l;
+                    let c = (w + l).saturating_sub(k);
+                    if c > lo {
+                        w_[q] = c - 1;
+                        enqueue!(q, c - 1);
+                    } else {
+                        back_range_done!(q);
+                    }
+                }
+            }
+        };
+    }
+
+    fn start_of<'b>(seq: &'b [u8], win: usize, idx: Option<usize>, ranges: &[Range<usize>], n: usize, p: usize, k: usize) -> (Range<usize>, &'b [u8]) {
+        let I = if p == 0 { 0..n } else { idx.map_or(0..0, |idx| ranges[idx].clone()) };
+        (I, &seq[win + p..win + k])
+    }
 
     // Every slot takes a read, then the main loop until no slot holds one.
     for q in 0..SLOTS {
-        queue.load(q);
+        load!(q);
     }
-    while queue.active != 0 {
+    while active != 0 {
         // One continuation round: a continuation for every slot that has one.
-        let mut to_visit = queue.cont;
+        let mut to_visit = cont;
         while to_visit != 0 {
             let q = to_visit.trailing_zeros() as usize;
             to_visit &= to_visit - 1;
-            let x = queue.x[q];
-            let c = queue.cont_char(q);
+            let read = slot_read[q];
+            let x = prev_kmer[q];
+            let c = ACGT_TO_0123[read[s_[q] + k - 1] as usize] as usize;
             let J = if c >= 4 {
                 0..0
-            } else if queue.group & (1 << q) != 0 {
-                queue.group &= !(1 << q);
+            } else if group & (1 << q) != 0 {
+                group &= !(1 << q);
                 extend(&marks.group(x), c)
             } else {
                 let J = extend(&(x..x + 1), c);
                 if J.is_empty() {
-                    queue.group |= 1 << q;
+                    group |= 1 << q;
                     marks.prefetch(x);
                     continue;
                 }
                 J
             };
-            queue.cont &= !(1 << q);
-            queue.handle(q, if J.is_empty() { Err(k) } else { Ok(J.start) });
+            cont &= !(1 << q);
+            handle!(q, if J.is_empty() { Err(k) } else { Ok(J.start) });
         }
         // Searches from scratch: a full wave, ...
-        if queue.waiting.count_ones() as usize >= WAVE {
-            let slots = take_wave::<WAVE>(&mut queue.waiting, WAVE);
-            let results = search_wave(sbwt, &slots, |q| queue.start_of(q, &table.ranges, n));
+        if waiting.count_ones() as usize >= WAVE {
+            let slots = take_wave::<WAVE>(&mut waiting, WAVE);
+            let results = search_wave(sbwt, &slots, |q| start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k));
             for (i, result) in results.into_iter().enumerate() {
-                queue.handle(slots[i], result.map(|I| I.start).map_err(|c| p + c));
+                handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
             }
-        } else if queue.cont == 0 && queue.waiting.count_ones() >= 2 {
+        } else if cont == 0 && waiting.count_ones() >= 2 {
             // ... or, with fewer than WAVE waiting and nothing else to do, one wave
             // padded with repeats of its first search, ...
-            let count = queue.waiting.count_ones() as usize;
-            let slots = take_wave::<WAVE>(&mut queue.waiting, count);
-            let results = search_wave(sbwt, &slots, |q| queue.start_of(q, &table.ranges, n));
+            let count = waiting.count_ones() as usize;
+            let slots = take_wave::<WAVE>(&mut waiting, count);
+            let results = search_wave(sbwt, &slots, |q| start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k));
             for (i, result) in results.into_iter().enumerate().take(count) {
-                queue.handle(slots[i], result.map(|I| I.start).map_err(|c| p + c));
+                handle!(slots[i], result.map(|I| I.start).map_err(|c| p + c));
             }
-        } else if queue.cont == 0 {
+        } else if cont == 0 {
             // ... or a single search waiting, alone
-            let mut to_visit = queue.waiting;
-            queue.waiting = 0;
+            let mut to_visit = waiting;
+            waiting = 0;
             while to_visit != 0 {
                 let q = to_visit.trailing_zeros() as usize;
                 to_visit &= to_visit - 1;
                 let result = {
-                    let (I, rest) = queue.start_of(q, &table.ranges, n);
+                    let (I, rest) = start_of(slot_read[q], search_win[q], table_idx[q], &table.ranges, n, p, k);
                     search_from_len(sbwt, I, rest)
                 };
-                queue.handle(q, result.map(|I| I.start).map_err(|c| p + c));
-            }
-        }
-    }
-}
-
-// For the tests: how often FskipQueue::handle took each step: the results in the phases Run, Probe,
-// Back (not found), BackGallop, BackBisect and BackCont (indexes as in FskipPhase), a window found
-// in Back (6), and a gap found in a run by the continuations (7).
-#[cfg(test)]
-static FSKIP_STEPS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
-
-// The slots of restart_kmers_queued_fskip and the masks with one bit per slot. The state of the
-// slots is kept in one array per field (indexed by slot), as the local variables of the macros
-// that these methods replace were: one struct per slot measured 7% slower (job 3268699).
-struct FskipQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> {
-    sbwt: &'s SbwtIndex<SS>,
-    k: usize,
-    p: usize,
-    reads: &'a [R],
-    on_kmer: F,
-    // Each slot's read and its index in `reads`, and what the slot is doing
-    read: [&'a [u8]; SLOTS],
-    read_of: [usize; SLOTS],
-    phase: [FskipPhase; SLOTS],
-    s: [usize; SLOTS],                // Run, BackCont: current window
-    lo: [usize; SLOTS],               // Probe/Back: first undecided window
-    t: [usize; SLOTS],                // Probe: look-ahead window
-    w: [usize; SLOTS],                // Back: current window
-    resume_x: [Option<usize>; SLOTS], // Back: continue from the found probe t, ...
-    resume_run: [bool; SLOTS],        // ... or search t + 1 from scratch (after a targeted probe), or look ahead from t + 1
-    targeted: [bool; SLOTS],          // Probe: of the last window over the base of a failed continuation
-    l_est: [usize; SLOTS],            // The length at which the slot's last search failed (where to look ahead)
-    x: [usize; SLOTS],                // The colex rank of the k-mer the next continuation starts from
-    search_win: [usize; SLOTS],       // The window of the queued search from scratch, ...
-    table_idx: [Option<usize>; SLOTS], // ... starting from this entry of the lookup table
-    // The left gallop: the found window whose run is looked for and its rank, the first window
-    // of the run found so far and its rank, the first window not known absent left of it, the
-    // gallop distance, the rightmost failed probe and its length, and the ranges left by a gap in
-    // a run.
-    bf_w: [usize; SLOTS],
-    bf_x: [usize; SLOTS],
-    run_s: [usize; SLOTS],
-    run_s_x: [usize; SLOTS],
-    left: [usize; SLOTS],
-    gd: [usize; SLOTS],
-    absent: [Option<(usize, usize)>; SLOTS],
-    pending: [Vec<(usize, usize)>; SLOTS],
-    next_read: usize, // The next read of `reads` to give to a slot
-    active: u64,      // Slots that hold a read
-    cont: u64,        // Slots whose next step is a continuation
-    group: u64,       // Slots whose continuation from the k-mer failed: retried from its suffix group
-    waiting: u64,     // Slots with a search from scratch queued
-    run_search: u64,  // Run: the pending step is a search from scratch (not a continuation)
-}
-
-impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> FskipQueue<'a, 's, SS, R, F, SLOTS> {
-    fn new(sbwt: &'s SbwtIndex<SS>, reads: &'a [R], on_kmer: F) -> Self {
-        let (k, p) = (sbwt.k(), sbwt.get_lookup_table().prefix_length);
-        Self {
-            sbwt, k, p, reads, on_kmer,
-            read: [&[]; SLOTS], read_of: [0; SLOTS], phase: [FskipPhase::Run; SLOTS], s: [0; SLOTS], lo: [0; SLOTS], t: [0; SLOTS], w: [0; SLOTS],
-            resume_x: [None; SLOTS], resume_run: [false; SLOTS], targeted: [false; SLOTS], l_est: [15.min(k); SLOTS], x: [0; SLOTS],
-            search_win: [0; SLOTS], table_idx: [None; SLOTS], bf_w: [0; SLOTS], bf_x: [0; SLOTS], run_s: [0; SLOTS], run_s_x: [0; SLOTS],
-            left: [0; SLOTS], gd: [0; SLOTS], absent: [None; SLOTS], pending: std::array::from_fn(|_| Vec::new()),
-            next_read: 0, active: 0, cont: 0, group: 0, waiting: 0, run_search: 0,
-        }
-    }
-
-    // The next character of the continuing run of slot q (its current window is `s`).
-    #[inline(always)]
-    fn cont_char(&self, q: usize) -> usize {
-        ACGT_TO_0123[self.read[q][self.s[q] + self.k - 1] as usize] as usize
-    }
-
-    // Starting interval of the pending search of slot q (from the table, of `n` sets) and the rest
-    // of its k-mer.
-    #[inline(always)]
-    #[allow(non_snake_case)]
-    fn start_of(&self, q: usize, ranges: &[Range<usize>], n: usize) -> (Range<usize>, &'a [u8]) {
-        let I = if self.p == 0 { 0..n } else { self.table_idx[q].map_or(0..0, |idx| ranges[idx].clone()) };
-        let win = self.search_win[q];
-        (I, &self.read[q][win + self.p..win + self.k])
-    }
-
-    // Slot q queues the search of window win from scratch (and prefetches its lookup table entry).
-    #[inline(always)]
-    fn enqueue(&mut self, q: usize, win: usize) {
-        self.waiting |= 1 << q;
-        self.run_search |= 1 << q;
-        self.search_win[q] = win;
-        if self.p > 0 {
-            self.table_idx[q] = table_index(self.read[q], win, self.p);
-            if let Some(idx) = self.table_idx[q] {
-                crate::util::prefetch_read(self.sbwt.get_lookup_table().ranges.as_ptr().wrapping_add(idx));
-            }
-        }
-    }
-
-    // Slot q continues at window s from k-mer x in `phase` (Run or BackCont), and prefetches the
-    // memory of the continuation.
-    #[inline(always)]
-    fn start_cont(&mut self, q: usize, phase: FskipPhase, s: usize, x: usize) {
-        (self.phase[q], self.s[q], self.x[q]) = (phase, s, x);
-        self.cont |= 1 << q;
-        self.run_search &= !(1 << q);
-        let c = self.cont_char(q);
-        if c < 4 {
-            self.sbwt.prefetch_lf_step_interval(&(x..x + 1), c);
-        }
-    }
-
-    // Slot q takes the next read of at least k characters (and queues the search of its first
-    // window), or becomes empty if there is none.
-    #[inline(always)]
-    fn load(&mut self, q: usize) {
-        let k = self.k;
-        while self.next_read < self.reads.len() && self.reads[self.next_read].as_ref().len() < k {
-            self.next_read += 1;
-        }
-        if self.next_read < self.reads.len() {
-            let r = self.next_read;
-            (self.read_of[q], self.read[q], self.s[q], self.phase[q], self.l_est[q]) = (r, self.reads[r].as_ref(), 0, FskipPhase::Run, 15.min(k));
-            self.pending[q].clear();
-            self.next_read += 1;
-            self.active |= 1 << q;
-            self.enqueue(q, 0);
-        } else {
-            self.active &= !(1 << q);
-        }
-    }
-
-    // The number of windows of the read of slot q.
-    #[inline(always)]
-    fn n_windows(&self, q: usize) -> usize {
-        self.read[q].len() - self.k + 1
-    }
-
-    // Slot q continues its run at window s from k-mer x (or loads the next read after the last window).
-    #[inline(always)]
-    fn run_from(&mut self, q: usize, s: usize, x: usize) {
-        if s == self.n_windows(q) {
-            self.load(q);
-        } else {
-            self.start_cont(q, FskipPhase::Run, s, x);
-        }
-    }
-
-    // Slot q searches window s from scratch in its run (or loads the next read after the last window).
-    #[inline(always)]
-    fn run_search_at(&mut self, q: usize, s: usize) {
-        if s == self.n_windows(q) {
-            self.load(q);
-        } else {
-            (self.phase[q], self.s[q]) = (FskipPhase::Run, s);
-            self.enqueue(q, s);
-        }
-    }
-
-    // Slot q looks ahead from the undecided window lo (or loads the next read if there is none).
-    #[inline(always)]
-    fn probe_from(&mut self, q: usize, lo: usize) {
-        let m = self.n_windows(q);
-        if lo >= m {
-            self.load(q);
-        } else {
-            let t = (lo + self.k.saturating_sub(self.l_est[q]).max(1)).min(m - 1);
-            (self.phase[q], self.lo[q], self.t[q], self.targeted[q]) = (FskipPhase::Probe, lo, t, false);
-            self.enqueue(q, t);
-        }
-    }
-
-    // Slot q ends a right-to-left pass: continues from the found probe, or looks ahead after it.
-    #[inline(always)]
-    fn end_back(&mut self, q: usize) {
-        let t = self.t[q];
-        match self.resume_x[q] {
-            Some(x) => self.run_from(q, t + 1, x),
-            None if self.resume_run[q] => self.run_search_at(q, t + 1),
-            None => self.probe_from(q, t + 1),
-        }
-    }
-
-    // The range lo.. of the right-to-left pass of slot q is decided: the next range left by a gap,
-    // or the end of the pass.
-    #[inline(always)]
-    fn back_range_done(&mut self, q: usize) {
-        match self.pending[q].pop() {
-            Some((lo, hi)) => {
-                (self.phase[q], self.lo[q], self.w[q]) = (FskipPhase::Back, lo, hi);
-                self.enqueue(q, hi);
-            }
-            None => self.end_back(q),
-        }
-    }
-
-    // Slot q has decided the run ending at bf_w: the pass goes on left of the windows the failed
-    // probe next to it showed absent, or the range is done.
-    #[inline(always)]
-    fn back_after_run(&mut self, q: usize) {
-        let mut next = None;
-        if let Some((a, l)) = self.absent[q] {
-            self.l_est[q] = l;
-            let c = (a + l).saturating_sub(self.k);
-            if c > self.lo[q] {
-                next = Some(c - 1);
-            }
-        }
-        match next {
-            Some(w) => {
-                (self.phase[q], self.w[q]) = (FskipPhase::Back, w);
-                self.enqueue(q, w);
-            }
-            None => self.back_range_done(q),
-        }
-    }
-
-    // The next bisection probe of slot q, or the continuations from the first window of the run.
-    #[inline(always)]
-    fn back_bisect(&mut self, q: usize) {
-        if self.left[q] < self.run_s[q] {
-            let mid = self.left[q] + (self.run_s[q] - self.left[q]) / 2;
-            (self.phase[q], self.w[q]) = (FskipPhase::BackBisect, mid);
-            self.enqueue(q, mid);
-            return;
-        }
-        let (r, run_s, run_s_x, bf_w) = (self.read_of[q], self.run_s[q], self.run_s_x[q], self.bf_w[q]);
-        (self.on_kmer)(r, run_s, run_s_x);
-        if run_s + 1 < bf_w {
-            self.start_cont(q, FskipPhase::BackCont, run_s + 1, run_s_x);
-        } else {
-            if run_s < bf_w {
-                (self.on_kmer)(r, bf_w, self.bf_x[q]);
-            }
-            self.back_after_run(q);
-        }
-    }
-
-    // The left gallop of slot q from the found window bf_w: the next probe, or the bisection.
-    #[inline(always)]
-    fn back_gallop(&mut self, q: usize) {
-        if self.bf_w[q] - self.lo[q] >= self.gd[q] {
-            let probe = self.bf_w[q] - self.gd[q];
-            (self.phase[q], self.w[q]) = (FskipPhase::BackGallop, probe);
-            self.enqueue(q, probe);
-        } else {
-            self.left[q] = self.lo[q];
-            self.back_bisect(q);
-        }
-    }
-
-    // Slot q starts the left gallop from window w, found with rank x.
-    #[inline(always)]
-    fn start_gallop(&mut self, q: usize, w: usize, x: usize) {
-        (self.bf_w[q], self.bf_x[q], self.run_s[q], self.run_s_x[q], self.absent[q], self.gd[q]) = (w, x, w, x, None, 1);
-        self.back_gallop(q);
-    }
-
-    // The result of the pending continuation or search of slot q (Err(l): the first l characters
-    // are in no k-mer; l = k for a failed continuation).
-    #[inline(always)]
-    fn handle(&mut self, q: usize, res: Result<usize, usize>) {
-        let k = self.k;
-        let r = self.read_of[q];
-        #[cfg(test)]
-        FSKIP_STEPS[if self.phase[q] == FskipPhase::Back && res.is_ok() { 6 } else { self.phase[q] as usize }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match self.phase[q] {
-            FskipPhase::Run => match res {
-                Ok(x) => {
-                    let s = self.s[q];
-                    (self.on_kmer)(r, s, x);
-                    self.run_from(q, s + 1, x);
-                }
-                Err(l) => {
-                    let (s, m) = (self.s[q], self.n_windows(q));
-                    if self.run_search & (1 << q) != 0 {
-                        // A failed search from scratch: a stretch not in the index.
-                        self.l_est[q] = l;
-                        self.probe_from(q, s + 1);
-                    } else if s + 1 >= m {
-                        self.load(q);
-                    } else {
-                        // A failed continuation: look ahead to the last window over its base.
-                        let t = (s + k - 1).min(m - 1);
-                        (self.phase[q], self.lo[q], self.t[q], self.targeted[q]) = (FskipPhase::Probe, s + 1, t, true);
-                        self.enqueue(q, t);
-                    }
-                }
-            },
-            FskipPhase::Probe => {
-                let (lo, t) = (self.lo[q], self.t[q]);
-                match res {
-                    Err(l) => {
-                        self.l_est[q] = l;
-                        let c = (t + l).saturating_sub(k);
-                        if c > lo {
-                            (self.phase[q], self.w[q], self.resume_x[q], self.resume_run[q]) = (FskipPhase::Back, c - 1, None, self.targeted[q]);
-                            self.enqueue(q, c - 1);
-                        } else if self.targeted[q] {
-                            self.run_search_at(q, t + 1);
-                        } else {
-                            self.probe_from(q, t + 1);
-                        }
-                    }
-                    Ok(x) => {
-                        if t > lo {
-                            self.resume_x[q] = Some(x);
-                            self.start_gallop(q, t, x);
-                        } else {
-                            (self.on_kmer)(r, t, x);
-                            self.run_from(q, t + 1, x);
-                        }
-                    }
-                }
-            }
-            // A window found starts the gallop to the left end of its run.
-            FskipPhase::Back if res.is_ok() => {
-                let w = self.w[q];
-                self.start_gallop(q, w, res.unwrap());
-            }
-            FskipPhase::BackGallop => match res {
-                Ok(x) => {
-                    (self.run_s[q], self.run_s_x[q]) = (self.w[q], x);
-                    self.gd[q] = 2 * self.gd[q] + 1;
-                    self.back_gallop(q);
-                }
-                Err(l) => {
-                    (self.absent[q], self.left[q]) = (Some((self.w[q], l)), self.w[q] + 1);
-                    self.back_bisect(q);
-                }
-            },
-            FskipPhase::BackBisect => {
-                match res {
-                    Ok(x) => (self.run_s[q], self.run_s_x[q]) = (self.w[q], x),
-                    Err(l) => (self.absent[q], self.left[q]) = (Some((self.w[q], l)), self.w[q] + 1),
-                }
-                self.back_bisect(q);
-            }
-            FskipPhase::BackCont => {
-                let (s, w) = (self.s[q], self.bf_w[q]);
-                match res {
-                    Ok(x) => {
-                        (self.on_kmer)(r, s, x);
-                        if s + 1 == w {
-                            (self.on_kmer)(r, w, self.bf_x[q]);
-                            self.back_after_run(q);
-                        } else {
-                            self.start_cont(q, FskipPhase::BackCont, s + 1, x);
-                        }
-                    }
-                    Err(_) => {
-                        // A gap the probes missed: windows s + 1..w are decided later.
-                        if s + 1 < w {
-                            self.pending[q].push((s + 1, w - 1));
-                            #[cfg(test)]
-                            FSKIP_STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        (self.on_kmer)(r, w, self.bf_x[q]);
-                        self.back_after_run(q);
-                    }
-                }
-            }
-            // Not found: windows w + l - k..=w contain the first l characters of window w.
-            FskipPhase::Back => {
-                let l = res.unwrap_err();
-                self.l_est[q] = l;
-                let c = (self.w[q] + l).saturating_sub(k);
-                if c > self.lo[q] {
-                    self.w[q] = c - 1;
-                    self.enqueue(q, c - 1);
-                } else {
-                    self.back_range_done(q);
-                }
+                handle!(q, result.map(|I| I.start).map_err(|c| p + c));
             }
         }
     }
