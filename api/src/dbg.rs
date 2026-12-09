@@ -420,6 +420,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                 if line.len() > 0 { // The split will always produce an empty line at the end
                     write!(fasta_out, ">{}\n", n_unitigs_written).unwrap();
                     fasta_out.write(line).unwrap();
+                    fasta_out.write(b"\n").unwrap();
                     *n_unitigs_written += 1;
                 }
             }
