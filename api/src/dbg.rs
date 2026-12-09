@@ -419,7 +419,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
             for line in buf.split(|&b| b == b'\n') {
                 if line.len() > 0 { // The split will always produce an empty line at the end
                     write!(fasta_out, ">{}\n", n_unitigs_written).unwrap();
-                    fasta_out.write(buf).unwrap();
+                    fasta_out.write(line).unwrap();
                     *n_unitigs_written += 1;
                 }
             }
