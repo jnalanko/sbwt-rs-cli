@@ -319,9 +319,11 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     }
 
     // Iterates unitigs in parallel. There will be one thread per callback that is passed in.
+    // The callback is called with Some(&[Node]) when there is a unitig, and with None at the
+    // end to signal the callback that there will be no more unitigs (so it can e.g. flush its buffers).
     // The starting points of cyclic unitigs may vary nondeterministically between calls because
     // of parallelism.
-    pub fn iter_unitigs_with_callbacks<F: FnMut(&[Node]) + Send + Sync>(&self, callbacks: Vec<F>){
+    pub fn iter_unitigs_with_callbacks<F: FnMut(Option<&[Node]>) + Send + Sync>(&self, callbacks: Vec<F>){
 
         let n_threads = callbacks.len();
         assert!(n_threads > 0);
@@ -343,7 +345,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                         for colex in stripe {
                             if !self.dummy_marks[colex] && self.is_first_kmer_of_unitig(Node{id: colex}) {
                                 let nodes = self.walk_unitig_from(Node{id: colex});
-                                callback(&nodes);
+                                callback(Some(&nodes));
 
                                 // Mark the nodes as visited
                                 for u in nodes {
@@ -372,7 +374,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                         }
                         if !self.dummy_marks[colex] {
                             let nodes = self.walk_unitig_from(Node{id: colex});
-                            callbacks[n_cyclic % n_threads](&nodes);
+                            callbacks[n_cyclic % n_threads](Some(&nodes));
                             for u in nodes {
                                 assert!(!visited[u.id]);
                                 visited.set(u.id, true);
@@ -381,6 +383,10 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                             n_cyclic += 1;
                         }
                         colex += 1;
+                    }
+
+                    for mut cb in callbacks { // Signal that there are no more unitigs coming
+                        cb(None);
                     }
 
                     let end_time = std::time::Instant::now();
@@ -392,22 +398,53 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
 
     /// Writes the unitigs of the graph to the given writer in FASTA format.
     pub fn parallel_export_unitigs<W: Write + Send + Sync>(&self, fasta_out: W, n_threads: usize){
-        let unitig_id = 0_usize;
-        let shared_data = Arc::new(Mutex::new((fasta_out, unitig_id)));
+        let n_unitigs_written = 0_usize;
+        let shared_data = Arc::new(Mutex::new((fasta_out, n_unitigs_written)));
+        const BUFFER_FLUSH_THRSHOLD: usize = 10_000;
 
-        let write_unitig_callback = move |nodes : &[Node]| {
-            let (fasta_out, unitig_id) = &mut *shared_data.lock().unwrap();
-            let mut unitig_string = Vec::<u8>::new();
-            self.push_unitig_string(nodes, &mut unitig_string);
-            write!(fasta_out, ">{}\n{}\n", unitig_id, String::from_utf8_lossy(&unitig_string)).unwrap();
-            *unitig_id += 1;
+        let flush = |buf: &mut Vec<u8>| {
+            // Buf is an ASCII string with one sequence per line.
+            // Writes as FASTA, adding sequence headers 0,1,2,3....
+            let (fasta_out, n_unitigs_written) = &mut *shared_data.lock().unwrap();
+            for line in buf.split(|&b| b == b'\n') {
+                if line.len() > 0 { // The split will always produce an empty line at the end
+                    write!(fasta_out, ">{}\n", n_unitigs_written).unwrap();
+                    fasta_out.write(buf).unwrap();
+                    *n_unitigs_written += 1;
+                }
+            }
+            buf.clear();
         };
 
-        self.iter_unitigs_with_callback(write_unitig_callback, n_threads);
+        let callback_factory = || {
+            // Create a callback with its own buffers captured from here
+            let mut output_buf = Vec::<u8>::new();
+            let mut unitig_string_buf = Vec::<u8>::new();
+            move |nodes: Option<&[Node]>| {
+                if let Some(nodes) = nodes {
+                    // Get the unitig string
+                    unitig_string_buf.clear();
+                    self.push_unitig_string(nodes, &mut unitig_string_buf);
 
+                    // Push a line to the local buffer
+                    output_buf.extend(&unitig_string_buf);
+                    output_buf.push(b'\n');
+
+                    if output_buf.len() > BUFFER_FLUSH_THRSHOLD {
+                        flush(&mut output_buf);
+                    }
+                } else { // End of iteration signal
+                    flush(&mut output_buf);
+                }
+            }
+        };
+
+        let callbacks = (0..n_threads).map(|_| {
+            callback_factory()
+        }).collect();
+
+        self.iter_unitigs_with_callbacks(callbacks);
     }
-
-
 
     pub fn is_first_kmer_of_unitig(&self, v: Node) -> bool {
         let predecessor = self.sbwt.inverse_lf_step(v.id).unwrap();
