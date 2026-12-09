@@ -2,6 +2,7 @@
 
 use crate::{atomic_bitmap::AtomicBitmap, sbwt::SbwtIndex};
 use crate::subsetseq::SubsetSeq;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Release};
 use std::{io::Write, sync::Mutex};
@@ -317,12 +318,13 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         None
     }
 
-    // Iterates unitigs in parallel and calls the given callback on each. The callback
-    // is given the nodes in the unitig in order.
-    // The starting point of cyclic unitigs may vary nondeterministically between calls because
+    // Iterates unitigs in parallel. There will be one thread per callback that is passed in.
+    // The starting points of cyclic unitigs may vary nondeterministically between calls because
     // of parallelism.
-    pub fn iter_unitigs_with_callback<F: Fn(&[Node]) + Send + Sync>(&self, callback: F, n_threads: usize){
+    pub fn iter_unitigs_with_callbacks<F: FnMut(&[Node]) + Send + Sync>(&self, callbacks: Vec<F>){
 
+        let n_threads = callbacks.len();
+        assert!(n_threads > 0);
         let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
 
         thread_pool.install(|| {
@@ -332,24 +334,28 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
 
                     let n_unitigs = AtomicUsize::new(0);
                     let visited = AtomicBitmap::new(self.sbwt.n_sets());
+                    let n = self.sbwt.n_sets();
 
                     log::info!("Iterating acyclic unitigs");
-                    (0..self.sbwt.n_sets())
-                    .into_par_iter()
-                    .filter(|&colex| !self.dummy_marks[colex])
-                    .filter(|&colex| self.is_first_kmer_of_unitig(Node{id: colex}))
-                    .for_each(|colex| {
-                        let nodes = self.walk_unitig_from(Node{id: colex});
-                        callback(&nodes);
+                    // Thread t works on all colex ranks that are t mod n_threads
+                    let work_stripes = callbacks.into_iter().enumerate().map(|(t, cb)| (cb, (t..n).step_by(n_threads)));
+                    let mut callbacks: Vec<F> = work_stripes.par_bridge().map(|(mut callback, stripe)| {
+                        for colex in stripe {
+                            if !self.dummy_marks[colex] && self.is_first_kmer_of_unitig(Node{id: colex}) {
+                                let nodes = self.walk_unitig_from(Node{id: colex});
+                                callback(&nodes);
 
-                        // Mark the nodes as visited
-                        for u in nodes {
-                            assert!(!visited.get(u.id));
-                            visited.set(u.id, true);
+                                // Mark the nodes as visited
+                                for u in nodes {
+                                    assert!(!visited.get(u.id));
+                                    visited.set(u.id, true);
+                                }
+
+                                n_unitigs.fetch_add(1, Release);
+                            }
                         }
-
-                        n_unitigs.fetch_add(1, Release);
-                     });
+                        callback // Return back the ownership of the callback for the next phase
+                    }).collect();
 
                     log::info!("Iterating cyclic unitigs");
 
@@ -358,6 +364,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                     // Only disjoint cyclic unitigs remain. There are probably very few of these,
                     // so single-threaded iteration is ok.
                     let mut colex = 0_usize;
+                    let mut n_cyclic = 0_usize;
                     while colex < self.sbwt.n_sets() {
                         match visited[colex..].first_zero() {
                             Some(off) => colex += off,
@@ -365,12 +372,13 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
                         }
                         if !self.dummy_marks[colex] {
                             let nodes = self.walk_unitig_from(Node{id: colex});
-                            callback(&nodes);
+                            callbacks[n_cyclic % n_threads](&nodes);
                             for u in nodes {
                                 assert!(!visited[u.id]);
                                 visited.set(u.id, true);
                             }
                             n_unitigs.fetch_add(1, Release);
+                            n_cyclic += 1;
                         }
                         colex += 1;
                     }
@@ -383,48 +391,23 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     }
 
     /// Writes the unitigs of the graph to the given writer in FASTA format.
-    /// The unitigs are numbered 0, 1, 2, ... in the order they are written; the order varies
-    /// between calls because of parallelism.
     pub fn parallel_export_unitigs<W: Write + Send + Sync>(&self, fasta_out: W, n_threads: usize){
-        // Each thread builds the strings of its unitigs into a buffer of its own, and the shared
-        // writer is locked only to write a full buffer, when its unitigs get their numbers. So the
-        // strings are built in parallel (the first k-mer of a unitig takes k - 1 inverse LF steps).
-        const BUFFER_BYTES: usize = 1 << 20;
-        let n_threads = n_threads.max(1);
-        let shared_data = Mutex::new((fasta_out, 0_usize)); // The writer and the number of the next unitig
-        // Per thread of the pool of iter_unitigs_with_callback: the unitig strings one after
-        // another, and where each one ends.
-        let buffers: Vec<Mutex<(Vec<u8>, Vec<usize>)>> = (0..n_threads).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+        let unitig_id = 0_usize;
+        let shared_data = Arc::new(Mutex::new((fasta_out, unitig_id)));
 
-        let flush = |(strings, ends): &mut (Vec<u8>, Vec<usize>)| {
+        let write_unitig_callback = move |nodes : &[Node]| {
             let (fasta_out, unitig_id) = &mut *shared_data.lock().unwrap();
-            let mut start = 0;
-            for &end in ends.iter() {
-                write!(fasta_out, ">{}\n", unitig_id).unwrap();
-                fasta_out.write_all(&strings[start..end]).unwrap();
-                fasta_out.write_all(b"\n").unwrap();
-                *unitig_id += 1;
-                start = end;
-            }
-            strings.clear();
-            ends.clear();
-        };
-
-        let write_unitig_callback = |nodes : &[Node]| {
-            let buffer = &mut *buffers[rayon::current_thread_index().unwrap_or(0) % n_threads].lock().unwrap();
-            self.push_unitig_string(nodes, &mut buffer.0);
-            buffer.1.push(buffer.0.len());
-            if buffer.0.len() >= BUFFER_BYTES {
-                flush(buffer);
-            }
+            let mut unitig_string = Vec::<u8>::new();
+            self.push_unitig_string(nodes, &mut unitig_string);
+            write!(fasta_out, ">{}\n{}\n", unitig_id, String::from_utf8_lossy(&unitig_string)).unwrap();
+            *unitig_id += 1;
         };
 
         self.iter_unitigs_with_callback(write_unitig_callback, n_threads);
 
-        for buffer in &buffers {
-            flush(&mut buffer.lock().unwrap());
-        }
     }
+
+
 
     pub fn is_first_kmer_of_unitig(&self, v: Node) -> bool {
         let predecessor = self.sbwt.inverse_lf_step(v.id).unwrap();
