@@ -318,11 +318,21 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         None
     }
 
-    // Iterates unitigs in parallel. There will be one thread per callback that is passed in.
-    // The callback is called with Some(&[Node]) when there is a unitig, and with None at the
-    // end to signal the callback that there will be no more unitigs (so it can e.g. flush its buffers).
-    // The starting points of cyclic unitigs may vary nondeterministically between calls because
-    // of parallelism.
+    /// Iterates unitigs in parallel. Calls the given callback for each unitig in arbitrary order.
+    /// The starting points of cyclic unitigs may vary nondeterministically between calls because
+    /// of parallelism. If you need separate callbacks for each thread with modifiable state (e.g. buffers),
+    /// use [Dbg::iter_unitigs_with_callbacks] instead.
+    pub fn iter_unitigs_with_callback<F: Fn(&[Node]) + Send + Sync>(&self, callback: F, n_threads: usize){
+        let wrapped_callback = |nodes: Option<&[Node]>| if let Some(nodes) = nodes { callback(nodes) };
+        let callbacks = vec![wrapped_callback; n_threads];
+        self.iter_unitigs_with_callbacks(callbacks);
+    }
+
+    /// Iterates unitigs in parallel. There will be one thread per callback that is passed in.
+    /// The callback is called with Some(&[Node]) when there is a unitig, and with None at the
+    /// end to signal the callback that there will be no more unitigs (so it can e.g. flush its buffers).
+    /// The starting points of cyclic unitigs may vary nondeterministically between calls because
+    /// of parallelism.
     pub fn iter_unitigs_with_callbacks<F: FnMut(Option<&[Node]>) + Send + Sync>(&self, callbacks: Vec<F>){
 
         let n_threads = callbacks.len();
