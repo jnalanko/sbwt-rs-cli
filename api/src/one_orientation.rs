@@ -83,9 +83,8 @@ pub fn select_one_orientation<SS: SubsetSeq + Sync, S: SeqStream, W: Write>(
     const CHUNK_CHARS: usize = 64 << 20;
     const UNITIGS_PER_TASK: usize = 4096;
     let k = sbwt.k();
-    let mut lookup = KmerLookupIndex::new(sbwt, sufgroups);
     // Each orientation is looked up on its own, also in a one-orientation index
-    lookup.canonical = false;
+    let lookup = KmerLookupIndex::new(sbwt, sufgroups, false);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
     let mut kept = bitvec::bitvec![0; sbwt.n_sets()]; // Bit r: the k-mer of colex rank r is kept
     let mut stats = OrientationSelectionStats::default();

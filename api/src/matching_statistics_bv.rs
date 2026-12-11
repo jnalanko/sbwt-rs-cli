@@ -40,9 +40,8 @@ const MS_BV_SLOTS: usize = 32;
 pub struct MatchingStatisticsBvIndex<'a, SS: SubsetSeq> {
     pub sbwt: &'a SbwtIndex<SS>,
     pub sufgroups: &'a Sufgroups,
-    /// Whether a query is searched in both orientations, as in [crate::MatchingStatisticsIndex]:
-    /// set for a one-orientation index ([SbwtIndex::rev_comp_property] Disjoint), or with
-    /// [MatchingStatisticsBvIndex::both_orientations].
+    /// Whether a query is searched in both orientations, as in [crate::MatchingStatisticsIndex]
+    /// (as given to [MatchingStatisticsBvIndex::new]).
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize, // Maximum length of a match
@@ -50,19 +49,13 @@ pub struct MatchingStatisticsBvIndex<'a, SS: SubsetSeq> {
 
 impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
 
-    /// Create a new matching statistics index from an SBWT index and its suffix group marks.
-    /// [MatchingStatisticsBvIndex::canonical] is taken from [SbwtIndex::rev_comp_property]
-    /// (Disjoint). Panics if the suffix group marks do not have one mark per node of the SBWT.
-    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
+    /// Create a new matching statistics index from an SBWT index and its suffix group marks, which
+    /// searches both orientations of each query if `both_orientations` is set
+    /// ([MatchingStatisticsBvIndex::canonical]). Panics if the suffix group marks do not have one
+    /// mark per node of the SBWT.
+    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups, both_orientations: bool) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector does not belong to the SBWT");
-        let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
-        MatchingStatisticsBvIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
-    }
-
-    /// Search both orientations of each query, as [crate::MatchingStatisticsIndex::both_orientations].
-    pub fn both_orientations(mut self) -> Self {
-        self.canonical = true;
-        self
+        MatchingStatisticsBvIndex{sbwt, sufgroups, canonical: both_orientations, n: sbwt.n_sets(), k: sbwt.k()}
     }
 
     pub fn k(&self) -> usize {
@@ -448,7 +441,7 @@ mod tests {
         fn check<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &crate::LcsArray, queries: &[Vec<u8>], what: &str) {
             let with_lcs = MatchingStatisticsIndex::new(sbwt, lcs);
             let sufgroups = Sufgroups::from_lcs(lcs, sbwt.k());
-            let index = MatchingStatisticsBvIndex::new(sbwt, &sufgroups);
+            let index = MatchingStatisticsBvIndex::new(sbwt, &sufgroups, false);
             for n_queries in [0, 1, 31, 32, 33, queries.len()] {
                 let qs: Vec<&[u8]> = queries[..n_queries].iter().map(|q| q.as_slice()).collect();
                 let expected: Vec<Vec<(usize, Range<usize>)>> = qs.iter().map(|q| with_lcs.matching_statistics(q)).collect();
@@ -498,8 +491,8 @@ mod tests {
         assert_eq!(index.matching_statistics_batched(qs), plain, "{}, both orientations", what);
     }
 
-    // An index built one-orientation (recorded Disjoint) is searched in both orientations without
-    // asking, with the same results as the LCS array.
+    // An index built one-orientation (recorded Disjoint) searched in both orientations: the same
+    // results as with the LCS array.
     #[test]
     fn disjoint_index_both_orientations() {
         let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| crate::util::gen_random_dna_string(400, 60 + i)).collect();
@@ -522,8 +515,8 @@ mod tests {
             let lcs = lcs.unwrap();
             assert_eq!(sbwt.rev_comp_property(), crate::RevCompProperty::Disjoint);
             let sufgroups = Sufgroups::from_lcs(&lcs, k);
-            let with_lcs = MatchingStatisticsIndex::new(&sbwt, &lcs);
-            let index = MatchingStatisticsBvIndex::new(&sbwt, &sufgroups);
+            let with_lcs = MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(&sbwt, &lcs) };
+            let index = MatchingStatisticsBvIndex::new(&sbwt, &sufgroups, true);
             check_both_orientations(&with_lcs, &index, &qs, &format!("one-orientation index, k = {}", k));
             // Some reverse complements win
             let mut reversed = 0;

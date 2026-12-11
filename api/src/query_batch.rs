@@ -335,7 +335,7 @@ mod tests {
         mixed.extend(crate::util::gen_random_dna_string(300, 9));
         reads.push(mixed);
         let slices: Vec<&[u8]> = reads.iter().map(|r| r.as_slice()).collect();
-        let lookup = KmerLookupIndex::new(&sbwt, &sufgroups);
+        let lookup = KmerLookupIndex::new(&sbwt, &sufgroups, false);
         let ms = MatchingStatisticsIndex::new(&sbwt, &lcs);
         let expected_lookup = lookup.streaming_search(&slices);
         let expected_ms = ms.matching_statistics_batched(&slices);

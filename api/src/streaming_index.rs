@@ -56,13 +56,16 @@ pub trait ContractLeft {
 pub struct MatchingStatisticsIndex<'a, E: ExtendRight, C: ContractLeft> {
     pub extend_right: &'a E,
     pub support: &'a C,
-    /// Whether a query is searched in both orientations, as in [crate::KmerLookupIndex]: set for a
-    /// one-orientation index ([SbwtIndex::rev_comp_property] Disjoint), or with
-    /// [MatchingStatisticsIndex::both_orientations]. Then the match lengths are those of the index
+    /// Whether a query is searched in both orientations, as in [crate::KmerLookupIndex]: false from
+    /// [MatchingStatisticsIndex::new]; set by the caller, e.g.
+    /// `MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(sbwt, lcs) }`, or
+    /// chosen from the [crate::RevCompProperty] of the index by
+    /// [crate::sbwt_index_variant::SbwtIndexVariant::matching_statistics_batched_with]. Then the match lengths are those of the index
     /// with the reverse complements of its k-mers added, and the intervals are of either
     /// orientation (see [MatchingStatisticsIndex::matching_statistics_oriented]). The bounded
-    /// matching statistics, [MatchingStatisticsIndex::matching_statistics_update_step] and
-    /// [MatchingStatisticsIndex::shortest_freq_bound_suffixes] do not support it (they panic).
+    /// matching statistics, [MatchingStatisticsIndex::matching_statistics_update_step],
+    /// [MatchingStatisticsIndex::shortest_freq_bound_suffixes] and the iterators do not support it
+    /// (they panic).
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize, // Maximum length of a match
@@ -77,9 +80,9 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsIndex<'a, SbwtIndex<SS>, LcsArray> {
 
     /// Create a new streaming index using an SBWT index for right extensions
     /// and an LCS array for left contractions.
-    /// [MatchingStatisticsIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint).
+    /// The queries are searched forward only ([MatchingStatisticsIndex::canonical] not set).
     pub fn new(sbwt: &'a SbwtIndex<SS>, lcs: &'a LcsArray) -> Self {
-        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, canonical: sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint, n: sbwt.n_sets(), k: sbwt.k()}
+        MatchingStatisticsIndex{support: lcs, extend_right: sbwt, canonical: false, n: sbwt.n_sets(), k: sbwt.k()}
     }
 
     pub fn k(&self) -> usize {
@@ -284,14 +287,6 @@ impl LcsArray {
 
 impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E, C>{
 
-    /// Search the queries in both orientations, also if the index is not marked as a
-    /// one-orientation index, as [crate::KmerLookupIndex::both_orientations] (see
-    /// [MatchingStatisticsIndex::canonical]).
-    pub fn both_orientations(mut self) -> Self {
-        self.canonical = true;
-        self
-    }
-
     /// Returns an array A of length `query.len()`, where A\[i\] is a pair (d, I) where d is the length of the shortest suffix
     /// of `query[0..=i]` that occurs at most `freq_bound` times in the de Bruijn graph of the k-mers in the index, and
     /// I is the colexicographic interval of that suffix. Such match may not exist, in which case A\[i\] is None.
@@ -344,6 +339,10 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
     /// For a length-bounded version, see [Self::bounded_matching_statistics].
     #[allow(non_snake_case)]
     pub fn matching_statistics(&self, query: &[u8]) -> Vec<(usize, std::ops::Range<usize>)> {
+        if self.canonical {
+            // Both orientations: from the batched search, as the iterator goes forward only
+            return self.matching_statistics_oriented(query).into_iter().map(|(d, I, _)| (d, I)).collect();
+        }
         let iter = self.matching_statistics_iter(query);
         iter.collect()
     }
@@ -398,24 +397,17 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
 
     /// Returns a [MatchingStatisticsIterator] for streaming the matching statistics.
     ///
-    /// If [MatchingStatisticsIndex::canonical] is set, the matching statistics in both orientations
-    /// ([MatchingStatisticsIndex::matching_statistics_oriented], without the orientations) are
-    /// computed when the iterator is created, and the iterator hands them out.
+    /// The iterator goes forward only, in constant space: panics if
+    /// [MatchingStatisticsIndex::canonical] is set (the batched search,
+    /// [MatchingStatisticsIndex::matching_statistics_batched_with], supports both orientations).
     pub fn matching_statistics_iter<'a>(&self, query: &'a [u8]) -> MatchingStatisticsIterator<'index, 'a, E, C> {
-        if self.canonical {
-            let results: Vec<(usize, Range<usize>)> = self.matching_statistics_oriented(query).into_iter().map(|(d, I, _)| (d, I)).collect();
-            let forward = MatchingStatisticsIndex { extend_right: self.extend_right, support: self.support, canonical: false, n: self.n, k: self.k };
-            let mut iter = forward.bounded_matching_statistics_iter(query, usize::MAX);
-            iter.precomputed = Some(results.into_iter());
-            return iter;
-        }
         self.bounded_matching_statistics_iter(query, usize::MAX)
     }
 
     /// Returns a [MatchingStatisticsIterator] for streaming the matching statistics with a given length bound
     /// smaller than [Self::k()]
     pub fn bounded_matching_statistics_iter<'a>(&self, query: &'a [u8], length_bound: usize) -> MatchingStatisticsIterator<'index, 'a, E, C> {
-        assert!(!self.canonical, "bounded matching statistics are not supported in both orientations");
+        assert!(!self.canonical, "the matching statistics iterator goes forward only: not supported in both orientations (use the batched search)");
         MatchingStatisticsIterator { 
             colex_range: 0..self.n, 
             match_len: 0, 
@@ -428,7 +420,6 @@ impl<'index, E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'index, E,
             },
             query,
             length_bound,
-            precomputed: None,
         }
     }
 
@@ -668,18 +659,12 @@ pub struct MatchingStatisticsIterator<'a, 'b, E: ExtendRight, C: ContractLeft> {
     // Query
     query: &'b [u8],
     length_bound: usize,
-
-    // The results in both orientations, computed beforehand (MatchingStatisticsIndex::canonical)
-    precomputed: Option<std::vec::IntoIter<(usize, Range<usize>)>>,
 }
 
 impl<E: ExtendRight, C: ContractLeft> Iterator for MatchingStatisticsIterator<'_, '_, E, C> {
     type Item = (usize, Range<usize>); // Left, colex interval
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(results) = self.precomputed.as_mut() {
-            return results.next();
-        }
         if self.query_pos < self.query.len() {
             (self.match_len, self.colex_range) = self.streaming_index.matching_statistics_update_step(self.query[self.query_pos], self.colex_range.clone(), self.match_len, self.length_bound);
             self.query_pos += 1;
@@ -862,7 +847,7 @@ mod tests {
     // lengths of the full index (with the reverse complements), with every method; each interval
     // is that of the match, or with reverse set that of its reverse complement, in the
     // one-orientation index, and reverse is set only when the reverse complement gives a longer
-    // match. both_orientations() on a full index changes nothing.
+    // match. Both orientations on a full index change nothing.
     #[test]
     #[allow(non_snake_case)]
     fn matching_statistics_in_both_orientations() {
@@ -901,9 +886,8 @@ mod tests {
             let (one, one_lcs) = BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true).build_lcs(true).run();
             let one_lcs = one_lcs.unwrap();
             let full_index = MatchingStatisticsIndex::new(&full, &full_lcs);
-            let index = MatchingStatisticsIndex::new(&one, &one_lcs);
-            assert!(index.canonical, "a one-orientation index is searched in both orientations");
-            let forward = MatchingStatisticsIndex { canonical: false, ..index };
+            let forward = MatchingStatisticsIndex::new(&one, &one_lcs);
+            let index = MatchingStatisticsIndex { canonical: true, ..forward };
             // The interval of a pattern in the one-orientation index
             let interval_of = |p: &[u8]| p.iter().fold(0..one.n_sets(), |I, &c| one.extend_right(I, c));
             let qs: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
@@ -924,11 +908,10 @@ mod tests {
                 }
                 let plain: Vec<(usize, Range<usize>)> = oriented.into_iter().map(|(d, I, _)| (d, I)).collect();
                 assert_eq!(index.matching_statistics(q), plain, "k = {}, query {}", k, r);
-                assert_eq!(index.matching_statistics_iter(q).collect::<Vec<_>>(), plain, "k = {}, query {}, iterator", k, r);
                 assert_eq!(batched[r], plain, "k = {}, query {}, batched", k, r);
             }
-            // both_orientations() on the full index: the same results as without
-            let both = MatchingStatisticsIndex::new(&full, &full_lcs).both_orientations();
+            // Both orientations on the full index: the same results as without
+            let both = MatchingStatisticsIndex { canonical: true, ..full_index };
             for q in &qs {
                 let lengths: Vec<usize> = both.matching_statistics(q).iter().map(|x| x.0).collect();
                 assert_eq!(lengths, full_index.matching_statistics(q).iter().map(|x| x.0).collect::<Vec<_>>(), "k = {}, full index in both orientations", k);
@@ -936,14 +919,24 @@ mod tests {
         }
     }
 
-    // The methods that do not support both orientations refuse them.
+    // The methods that do not support both orientations refuse them: the bounded matching
+    // statistics and the iterator.
     #[test]
-    #[should_panic(expected = "bounded matching statistics are not supported in both orientations")]
+    #[should_panic(expected = "the matching statistics iterator goes forward only: not supported in both orientations")]
     fn bounded_matching_statistics_refuse_both_orientations() {
         let seqs: Vec<&[u8]> = vec![b"ACGTTGCAAGT"];
         let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_slices(&seqs, 5).build_lcs(true).run();
         let lcs = lcs.unwrap();
-        MatchingStatisticsIndex::new(&sbwt, &lcs).both_orientations().bounded_matching_statistics(b"ACGTT", 3);
+        MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(&sbwt, &lcs) }.bounded_matching_statistics(b"ACGTT", 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "the matching statistics iterator goes forward only: not supported in both orientations")]
+    fn matching_statistics_iter_refuses_both_orientations() {
+        let seqs: Vec<&[u8]> = vec![b"ACGTTGCAAGT"];
+        let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_slices(&seqs, 5).build_lcs(true).run();
+        let lcs = lcs.unwrap();
+        let _ = MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(&sbwt, &lcs) }.matching_statistics_iter(b"ACGTT");
     }
 
     #[test]

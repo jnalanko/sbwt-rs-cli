@@ -15,8 +15,9 @@ use crate::util::ACGT_TO_0123;
 pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
     pub sbwt: &'a SbwtIndex<SS>,
     pub sufgroups: &'a Sufgroups,
-    /// Whether a k-mer of a read is looked up in both orientations: set for a one-orientation index
-    /// ([SbwtIndex::rev_comp_property] Disjoint), or with [KmerLookupIndex::both_orientations].
+    /// Whether a k-mer of a read is looked up in both orientations (as given to
+    /// [KmerLookupIndex::new]; [crate::sbwt_index_variant::SbwtIndexVariant::lookup_kmers] chooses
+    /// it from the [crate::RevCompProperty] of the index).
     pub canonical: bool,
     pub n: usize, // The empty string has colex range [0,n)
     pub k: usize,
@@ -24,23 +25,13 @@ pub struct KmerLookupIndex<'a, SS: SubsetSeq> {
 
 impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
 
-    /// Create a new k-mer lookup index from an SBWT index and its suffix group marks.
-    /// [KmerLookupIndex::canonical] is taken from [SbwtIndex::rev_comp_property] (Disjoint: a
-    /// one-orientation index, searched in both orientations).
-    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
+    /// Create a new k-mer lookup index from an SBWT index and its suffix group marks. With
+    /// `both_orientations`, a k-mer is found if it or its reverse complement is in the index (as
+    /// needed for a one-orientation index, [crate::RevCompProperty::Disjoint]); without, only the
+    /// k-mers as they are in the reads are looked up.
+    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups, both_orientations: bool) -> Self {
         assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector does not belong to the SBWT");
-        let canonical = sbwt.rev_comp_property() == crate::RevCompProperty::Disjoint;
-        KmerLookupIndex{sbwt, sufgroups, canonical, n: sbwt.n_sets(), k: sbwt.k()}
-    }
-
-    /// Look up the k-mers in both orientations, also if the index is not marked as a
-    /// one-orientation index (e.g. an index built without reverse complements, or before the mark
-    /// existed). Searching both orientations is never wrong, only slower on k-mers that are not in
-    /// the index; a one-orientation index is always searched in both, so there is no way to turn
-    /// it off.
-    pub fn both_orientations(mut self) -> Self {
-        self.canonical = true;
-        self
+        KmerLookupIndex{sbwt, sufgroups, canonical: both_orientations, n: sbwt.n_sets(), k: sbwt.k()}
     }
 
     pub fn k(&self) -> usize {
@@ -1697,7 +1688,7 @@ mod tests {
 
         fn check<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, sufgroups: &Sufgroups, queries: &[&[u8]], name: &str) {
             let k = sbwt.k();
-            let result = KmerLookupIndex::new(sbwt, sufgroups).streaming_search(queries);
+            let result = KmerLookupIndex::new(sbwt, sufgroups, false).streaming_search(queries);
             assert_eq!(result.len(), queries.len());
             for (read, ranks) in queries.iter().zip(result.iter()) {
                 let expected: Vec<Option<usize>> = if read.len() < k { vec![] } else {
@@ -1764,7 +1755,7 @@ mod tests {
         let before: Vec<usize> = FSKIP_STEPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         for k in [15, 31] {
             let (sbwt, _, sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
-            let result = KmerLookupIndex::new(&sbwt, &sufgroups).streaming_search(&queries);
+            let result = KmerLookupIndex::new(&sbwt, &sufgroups, false).streaming_search(&queries);
             for (read, ranks) in queries.iter().zip(result.iter()) {
                 let expected: Vec<Option<usize>> = read.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect();
                 assert_eq!(*ranks, expected, "k = {}, read {}", k, String::from_utf8_lossy(read));
@@ -1776,7 +1767,7 @@ mod tests {
         }
     }
 
-    // streaming_search in both orientations (a one-orientation index, or both_orientations()):
+    // streaming_search in both orientations (KmerLookupIndex::new with both_orientations):
     // exactly the windows whose k-mer or its reverse complement is in the index, with the colex
     // rank of one of them. Reads are mosaics of pieces of the indexed sequences in either
     // orientation (orientation switches inside a read, reverse runs in the middle and at the end),
@@ -1849,29 +1840,29 @@ mod tests {
                 let (mut one, _, one_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true).run_with_sufgroups();
                 one.set_lookup_table(crate::PrefixLookupTable::new(&one, p));
                 let name = format!("one orientation, p = {}", p);
-                check(KmerLookupIndex::new(&one, &one_sufgroups), &queries, &name);
+                check(KmerLookupIndex::new(&one, &one_sufgroups, true), &queries, &name);
                 // Query batches of fewer reads than slots (32), fewer than a wave (16), and
                 // just over 32
                 for n_reads in [1, 2, 15, 16, 31, 32, 33, 50] {
                     for start in [0, 2, 40] {
-                        check(KmerLookupIndex::new(&one, &one_sufgroups), &queries[start..start + n_reads], &format!("{}, {} reads from {}", name, n_reads, start));
+                        check(KmerLookupIndex::new(&one, &one_sufgroups, true), &queries[start..start + n_reads], &format!("{}, {} reads from {}", name, n_reads, start));
                     }
                 }
                 let (mut full, _, full_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
                 full.set_lookup_table(crate::PrefixLookupTable::new(&full, p));
-                check(KmerLookupIndex::new(&full, &full_sufgroups).both_orientations(), &queries, &format!("reverse complements, p = {}", p));
+                check(KmerLookupIndex::new(&full, &full_sufgroups, true), &queries, &format!("reverse complements, p = {}", p));
                 // A one-orientation build refuses this input, so it is built plain and searched in
                 // both orientations
                 let (mut red, _, red_sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&redundant, k).run_with_sufgroups();
                 red.set_lookup_table(crate::PrefixLookupTable::new(&red, p));
-                check(KmerLookupIndex::new(&red, &red_sufgroups).both_orientations(), &queries, &format!("some in both orientations, p = {}", p));
+                check(KmerLookupIndex::new(&red, &red_sufgroups, true), &queries, &format!("some in both orientations, p = {}", p));
             }
             let interleaved = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetInterleavedMatrix>().run_with_sufgroups();
-            check(KmerLookupIndex::new(&interleaved.0, &interleaved.2), &queries, "interleaved matrix");
+            check(KmerLookupIndex::new(&interleaved.0, &interleaved.2, true), &queries, "interleaved matrix");
             let correction_sets = crate::BitPackedKmerSortingMem::new_from_vecs(&one_seqs, k).one_orientation(true)
                 .subset_seq::<crate::SubsetCorrectionSets>().run_with_sufgroups();
-            check(KmerLookupIndex::new(&correction_sets.0, &correction_sets.2), &queries, "correction sets");
+            check(KmerLookupIndex::new(&correction_sets.0, &correction_sets.2, true), &queries, "correction sets");
         }
     }
 

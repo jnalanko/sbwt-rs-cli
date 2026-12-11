@@ -658,14 +658,9 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     ///
     /// Only the k'-mers as they are in the queries are searched, not their reverse complements.
     /// Panics if `k_prime` is 0 or larger than k.
-    ///
-    /// Panics on a one-orientation index ([RevCompProperty::Disjoint]): there a k'-mer may be in the
-    /// index only as its reverse complement, which this search would report as not found; the
-    /// search in both orientations is not supported yet.
     pub fn lookup_ranges(&self, queries: &[&[u8]], k_prime: usize, lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<std::ops::Range<usize>>>> {
         use crate::ContractLeft;
         assert!(k_prime > 0 && k_prime <= self.k, "k' = {} must be in 1..=k (k = {})", k_prime, self.k);
-        assert!(self.rev_comp != RevCompProperty::Disjoint, "lookup_ranges searches forward only and does not support a one-orientation (Disjoint) index yet");
         if let Some(lcs) = lcs {
             assert_eq!(lcs.len(), self.n_sets(), "the LCS array does not belong to the index");
             // Each match written directly as the result of the k'-mer that ends at its position
@@ -721,9 +716,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// [SbwtIndex::lookup_ranges] with k' = k, where every interval found holds one SBWT set.
     /// With `lcs`, from the matching statistics; without, the same as
     /// [SbwtIndex::lookup_kmers] (forward only), which searches from scratch with skips.
-    /// Panics on a one-orientation index ([RevCompProperty::Disjoint]), as [SbwtIndex::lookup_ranges].
     pub fn lookup_ranks(&self, queries: &[&[u8]], lcs: Option<&crate::LcsArray>) -> Vec<Vec<Option<usize>>> {
-        assert!(self.rev_comp != RevCompProperty::Disjoint, "lookup_ranks searches forward only and does not support a one-orientation (Disjoint) index yet");
         match lcs {
             Some(_) => self.lookup_ranges(queries, self.k, lcs).into_iter().map(|read| {
                 read.into_iter().map(|interval| interval.map(|interval| {
@@ -1582,8 +1575,8 @@ impl CheckState {
         }
         let t = std::time::Instant::now();
         let results = match shared.sufgroups {
-            // Forward only, whatever the recorded property (KmerLookupIndex::new would take it)
-            Some(sufgroups) => KmerLookupIndex { sbwt, sufgroups, canonical: false, n: sbwt.n_sets(), k }.streaming_search(&queries),
+            // Forward only
+            Some(sufgroups) => KmerLookupIndex::new(sbwt, sufgroups, false).streaming_search(&queries),
             None => sbwt.lookup_kmers(&queries, false),
         };
         self.search_s += t.elapsed().as_secs_f64();
@@ -2234,21 +2227,6 @@ mod tests {
     // lookup_ranges with and without the LCS array equals searching every k'-mer on its own, for
     // every k' from 1 to k (shorter and longer than the prefix lookup table); lookup_ranks equals
     // the k-mer lookups.
-    // lookup_ranges and lookup_ranks refuse a one-orientation index, with and without the LCS array.
-    #[test]
-    fn lookup_ranges_refuse_disjoint() {
-        let seqs: Vec<Vec<u8>> = vec![crate::util::gen_random_dna_string(200, 3)];
-        let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_vecs(&seqs, 15).one_orientation(true).build_lcs(true).run();
-        let lcs = lcs.unwrap();
-        assert_eq!(sbwt.rev_comp_property(), RevCompProperty::Disjoint);
-        let queries: Vec<&[u8]> = vec![&seqs[0][..50]];
-        for with_lcs in [false, true] {
-            let lcs = with_lcs.then_some(&lcs);
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sbwt.lookup_ranges(&queries, 10, lcs))).is_err(), "lookup_ranges, LCS {}", with_lcs);
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sbwt.lookup_ranks(&queries, lcs))).is_err(), "lookup_ranks, LCS {}", with_lcs);
-        }
-    }
-
     #[test]
     fn lookup_ranges_match_search() {
         let seqs: Vec<Vec<u8>> = (0..5_u64).map(|i| crate::util::gen_random_dna_string(150 + 37 * i as usize, 91 + i)).collect();

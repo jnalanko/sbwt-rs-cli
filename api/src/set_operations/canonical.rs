@@ -31,7 +31,7 @@ type BitVec = bitvec::vec::BitVec<u64, Lsb0>;
 pub fn found_in_either_orientation<SS1: SubsetSeq + Sync, SS2: SubsetSeq + Sync>(index: &SbwtIndex<SS1>, other: &SbwtIndex<SS2>, other_sufgroups: Option<&Sufgroups>, n_threads: usize) -> (BitVec, usize) {
     use std::sync::atomic::{AtomicU64, Ordering};
     assert_eq!(index.k(), other.k(), "the indexes have different k");
-    let lookup = other_sufgroups.map(|sufgroups| KmerLookupIndex::new(other, sufgroups).both_orientations());
+    let lookup = other_sufgroups.map(|sufgroups| KmerLookupIndex::new(other, sufgroups, true));
     const FLUSH_CHARS: usize = 1 << 20;
     let found: Vec<AtomicU64> = (0..index.n_sets().div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     // A thread's pieces, not looked up yet: their characters, the end of each, the set of each window
