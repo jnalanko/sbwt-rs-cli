@@ -229,16 +229,6 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
 
     assert!(index1.k() == index2.k());
     let k = index1.k();
-    // The RevCompProperty of the union: Closed if both inputs are, Unknown otherwise. Not Disjoint
-    // even if both inputs are, as one may have a k-mer and the other its reverse complement (the
-    // check, SbwtIndex::find_rev_comp_property, can tell).
-    let rev_comp = {
-        use crate::RevCompProperty::*;
-        match (index1.rev_comp_property(), index2.rev_comp_property()) {
-            (Closed, Closed) => Closed,
-            _ => Unknown,
-        }
-    };
     let merged_length = interleaving.s1.len();
     let n_kmers = merged_length - interleaving.is_dummy.count_ones();
     log::info!("Merging into {} distinct k-mers", n_kmers);
@@ -289,16 +279,14 @@ pub(crate) fn merge_impl<SS: SubsetSeq + Send + Sync>(
                 total_in_edges, stripped_len, stripped_len - 1 - total_in_edges);
         }
         log::info!("Building the subset rank structure");
-        let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
-        result.set_rev_comp_property(rev_comp);
+        let result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge/strip]");
         (result, Some(removed))
     } else {
         drop(interleaving);
         log::info!("Building the subset rank structure");
-        let mut result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
-        result.set_rev_comp_property(rev_comp);
+        let result = build_index(new_rows, n_kmers, k, n_threads, new_prefix_lookup_table_length);
         #[cfg(debug_assertions)]
         debug_assert_sbwt_invariant(&result, "[merge]");
         // Nothing was removed, either because stripping was not requested or because there was nothing to strip

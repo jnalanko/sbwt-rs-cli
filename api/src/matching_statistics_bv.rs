@@ -513,7 +513,7 @@ mod tests {
         for k in [15, 31, 32, 33, 63] {
             let (sbwt, lcs) = BitPackedKmerSortingMem::new_from_slices(&slices, k).one_orientation(true).build_lcs(true).run();
             let lcs = lcs.unwrap();
-            assert_eq!(sbwt.rev_comp_property(), crate::RevCompProperty::Disjoint);
+            assert!(sbwt.check_one_orientation(2).is_ok());
             let sufgroups = Sufgroups::from_lcs(&lcs, k);
             let with_lcs = MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(&sbwt, &lcs) };
             let index = MatchingStatisticsBvIndex::new(&sbwt, &sufgroups, true);

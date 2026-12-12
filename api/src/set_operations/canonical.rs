@@ -11,7 +11,7 @@ use bitvec::prelude::*;
 
 use super::{filter, merge, merge_with_removed_positions, result_k_minus_1_marks, MergeInterleaving};
 use super::intersect_difference::MissingSelectSupport;
-use crate::{KmerLookupIndex, RevCompProperty, SbwtIndex, SubsetSeq, Sufgroups};
+use crate::{KmerLookupIndex, SbwtIndex, SubsetSeq, Sufgroups};
 
 type BitVec = bitvec::vec::BitVec<u64, Lsb0>;
 
@@ -116,7 +116,8 @@ pub fn canonical_difference<SS1: SubsetSeq + Send + Sync + Clone, SS2: SubsetSeq
 /// `sufgroups1` and `sufgroups2` are the suffix-group bit vectors of `index1` and `index2`, if
 /// known: that of the larger index speeds up the lookups ([found_in_either_orientation]).
 ///
-/// Panics if an input is not Disjoint. The smaller index needs select support (for [filter]),
+/// Both inputs must be Disjoint (the caller checks it, e.g. on
+/// [crate::sbwt_index_variant::SbwtIndexVariant::rev_comp]). The smaller index needs select support (for [filter]),
 /// unless all or none of its k-mers are found.
 pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
     index1: Arc<SbwtIndex<SS>>,
@@ -126,8 +127,6 @@ pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
     new_prefix_lookup_table_length: usize,
     n_threads: usize,
 ) -> Result<SbwtIndex<SS>, MissingSelectSupport> {
-    assert!(index1.rev_comp_property() == RevCompProperty::Disjoint && index2.rev_comp_property() == RevCompProperty::Disjoint,
-        "the union in both orientations needs one-orientation (Disjoint) indexes");
     let (larger, smaller, larger_sufgroups) = if index2.n_kmers() > index1.n_kmers() { (index2, index1, sufgroups2) } else { (index1, index2, sufgroups1) };
     let (found, n_found) = found_in_either_orientation(&smaller, &larger, larger_sufgroups, n_threads);
     if n_found == smaller.n_kmers() {
@@ -141,10 +140,8 @@ pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
         Arc::new(filter(smaller, !found, None, new_prefix_lookup_table_length, false, n_threads)?)
     };
     // No k-mer of rest is in larger in either orientation: the merge compares strings correctly
-    let interleaving = Arc::new(MergeInterleaving::new_unchecked(&larger, &rest, false, n_threads));
-    let mut union = merge(larger, rest, interleaving, new_prefix_lookup_table_length, n_threads);
-    union.set_rev_comp_property(RevCompProperty::Disjoint);
-    Ok(union)
+    let interleaving = Arc::new(MergeInterleaving::new(&larger, &rest, false, n_threads));
+    Ok(merge(larger, rest, interleaving, new_prefix_lookup_table_length, n_threads))
 }
 
 /// The union of two one-orientation indexes, a k-mer and its reverse complement counting as the same
@@ -156,7 +153,7 @@ pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
 /// bit vector of the merged index, which RemoveRevComp needs, is taken from the merge
 /// ([result_k_minus_1_marks]) instead of computed from the merged index.
 ///
-/// Panics if an input is not Disjoint.
+/// Both inputs must be Disjoint (the caller checks it).
 pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync + 'static>(
     index1: Arc<SbwtIndex<SS>>,
     index2: Arc<SbwtIndex<SS>>,
@@ -165,9 +162,7 @@ pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync + 'static>(
     mem_gb: usize,
     temp_dir: impl Into<std::path::PathBuf>,
 ) -> SbwtIndex<SS> {
-    assert!(index1.rev_comp_property() == RevCompProperty::Disjoint && index2.rev_comp_property() == RevCompProperty::Disjoint,
-        "the union in both orientations needs one-orientation (Disjoint) indexes");
-    let interleaving = Arc::new(MergeInterleaving::new_unchecked(&index1, &index2, false, n_threads));
+    let interleaving = Arc::new(MergeInterleaving::new(&index1, &index2, false, n_threads));
     let is_leader = interleaving.is_leader.clone(); // 1 bit per position; the merge frees the rest
     let (merged, removed) = merge_with_removed_positions(index1, index2, interleaving, new_prefix_lookup_table_length, n_threads);
     let sufgroups = Sufgroups::new(result_k_minus_1_marks(&is_leader, Some(&removed), n_threads));
@@ -178,7 +173,7 @@ pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BitPackedKmerSortingMem, RevCompProperty};
+    use crate::BitPackedKmerSortingMem;
     use std::collections::HashSet;
 
     // The canonical form of a k-mer: the smaller of it and its reverse complement
@@ -206,9 +201,8 @@ mod tests {
         let mut b_seqs: Vec<Vec<u8>> = seqs[2..6].to_vec();
         crate::reverse_complement_in_place(&mut b_seqs[1]);
         let build = |s: &[Vec<u8>]| {
-            let (mut index, _) = BitPackedKmerSortingMem::new_from_vecs(s, k).build_select_support(true).run();
-            index.set_rev_comp_property(RevCompProperty::Disjoint); // Random sequences: no pairs
-            index
+            // Random sequences: no pairs, so Disjoint
+            BitPackedKmerSortingMem::new_from_vecs(s, k).build_select_support(true).run().0
         };
         let (a, b) = (build(&a_seqs), build(&b_seqs));
         assert!(a.check_one_orientation(2).is_ok() && b.check_one_orientation(2).is_ok());
@@ -230,7 +224,7 @@ mod tests {
             (canonical_intersect(Arc::new(a.clone()), &b, Some(&b_sufgroups), None, 4, 2).unwrap(), in_b),
             (canonical_difference(Arc::new(a.clone()), &b, Some(&b_sufgroups), None, 4, 2).unwrap(), not_in_b),
         ] {
-            assert_eq!(result.rev_comp_property(), RevCompProperty::Disjoint);
+            assert!(result.check_one_orientation(2).is_ok());
             let mut got = kmers_of(&result);
             let mut expected = expected;
             got.sort();
@@ -251,9 +245,8 @@ mod tests {
         let k = 21;
         let seqs: Vec<Vec<u8>> = (0..6_u64).map(|i| crate::util::gen_random_dna_string(300, 300 + i)).collect();
         let build = |s: &[Vec<u8>]| {
-            let (mut index, _) = BitPackedKmerSortingMem::new_from_vecs(s, k).build_select_support(true).run();
-            index.set_rev_comp_property(RevCompProperty::Disjoint); // Random sequences: no pairs
-            index
+            // Random sequences: no pairs, so Disjoint
+            BitPackedKmerSortingMem::new_from_vecs(s, k).build_select_support(true).run().0
         };
         let a_seqs: Vec<Vec<u8>> = seqs[0..4].to_vec();
         let mut b_seqs: Vec<Vec<u8>> = seqs[2..5].to_vec(); // Smaller than A
@@ -267,7 +260,6 @@ mod tests {
         let (a_sufgroups, b_sufgroups) = (Sufgroups::from_sbwt(&a, 2, false), Sufgroups::from_sbwt(&b, 2, false));
         for (x, y, sx, sy) in [(&a, &b, None, None), (&b, &a, None, None), (&a, &b, Some(&a_sufgroups), Some(&b_sufgroups)), (&b, &a, Some(&b_sufgroups), Some(&a_sufgroups))] {
             let union = canonical_union_filter(Arc::new(x.clone()), Arc::new(y.clone()), sx, sy, 4, 2).unwrap();
-            assert_eq!(union.rev_comp_property(), RevCompProperty::Disjoint);
             assert!(union.check_one_orientation(2).is_ok());
             let mut got = kmers_of(&union);
             got.sort();
@@ -279,7 +271,6 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("sbwt-canonical-union-test-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
         let rebuilt = canonical_union_rebuild(Arc::new(a.clone()), Arc::new(b.clone()), 4, 2, 1, &temp);
-        assert_eq!(rebuilt.rev_comp_property(), RevCompProperty::Disjoint);
         assert!(rebuilt.check_one_orientation(2).is_ok());
         let mut got: Vec<Vec<u8>> = kmers_of(&rebuilt).iter().map(|x| canonical(x)).collect();
         got.sort();
@@ -300,7 +291,7 @@ mod tests {
         expected.extend(kmers_of(&other));
         expected.sort();
         let union = canonical_union_filter(Arc::new(a.clone()), Arc::new(other), None, None, 4, 2).unwrap();
-        assert_eq!(union.rev_comp_property(), RevCompProperty::Disjoint);
+        assert!(union.check_one_orientation(2).is_ok());
         let mut got = kmers_of(&union);
         got.sort();
         assert_eq!(got, expected);

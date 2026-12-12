@@ -95,8 +95,6 @@ pub struct SbwtIndex<SS: SubsetSeq> {
     k: usize,
     C: Vec<usize>, // Cumulative character counts (includes one ghost dollar)
     prefix_lookup_table: PrefixLookupTable,
-    // Whether the reverse complements of the k-mers are in the index (see [SbwtIndex::rev_comp_property]).
-    rev_comp: RevCompProperty,
 }
 
 
@@ -351,7 +349,6 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
             k,
             C,
             prefix_lookup_table,
-            rev_comp: RevCompProperty::Unknown,
         };
 
         Ok(index)
@@ -612,21 +609,6 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// Get the SBWT set sequence of the data structure.
     pub fn sbwt(&self) -> &SS {
         &self.sbwt
-    }
-
-    /// Whether the reverse complements of the k-mers are in the index too ([RevCompProperty]), as
-    /// recorded by the builder, a check ([SbwtIndex::find_rev_comp_property]) or the file. The
-    /// k-mers of a [RevCompProperty::Disjoint] index are searched in both orientations.
-    pub fn rev_comp_property(&self) -> RevCompProperty {
-        self.rev_comp
-    }
-
-    /// Records the [RevCompProperty] of the index, without checking it. It is saved in the type
-    /// identifier of [crate::SbwtIndexVariant::serialize] and restored by
-    /// [crate::SbwtIndexVariant::load]. It is not part of [SbwtIndex::into_parts]: a conversion
-    /// through the parts has to set it again.
-    pub fn set_rev_comp_property(&mut self, property: RevCompProperty) {
-        self.rev_comp = property;
     }
 
     /// For each read of `queries`, the colex rank of each of its k-mers in order, or None if the
@@ -931,8 +913,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// its reverse complement is in the index too: [RevCompProperty::Closed] if every k-mer's is,
     /// [RevCompProperty::Disjoint] if no k-mer's is (a k-mer that is its own reverse complement,
     /// possible for even k, counts for both; Closed if both hold, e.g. without k-mers), and
-    /// [RevCompProperty::Unknown] otherwise. Stops as soon as the answer is Unknown. Does not change
-    /// the property recorded in the index ([SbwtIndex::set_rev_comp_property]). Needs only rank
+    /// [RevCompProperty::Unknown] otherwise. Stops as soon as the answer is Unknown. Needs only rank
     /// support; the method is that of [SbwtIndex::count_reverse_complements], also with the
     /// suffix group marks `sufgroups`, if given.
     pub fn find_rev_comp_property(&self, n_threads: usize, sufgroups: Option<&Sufgroups>) -> RevCompProperty where SS: Sync {
@@ -1027,7 +1008,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// Internal function: construct from parts.
     #[allow(non_snake_case)]
     pub fn from_parts(subset_rank: SS, n_kmers: usize, k: usize, C: Vec<usize>, prefix_lookup_table: PrefixLookupTable) -> Self {
-        Self {sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table, rev_comp: RevCompProperty::Unknown}
+        Self {sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table}
     }
 
     // Returns the subset rank structure, the number of k-mers, k, the C-array and the prefix lookup table
@@ -1044,7 +1025,7 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
         }
         let C = subset_rank.get_C_array();
         let n = subset_rank.len();
-        let mut index = Self{sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table: PrefixLookupTable::new_empty(n), rev_comp: RevCompProperty::Unknown};
+        let mut index = Self{sbwt: subset_rank, n_kmers, k, C, prefix_lookup_table: PrefixLookupTable::new_empty(n)};
         index.prefix_lookup_table = PrefixLookupTable::new(&index, precalc_prefix_length);
 
         index
@@ -1466,10 +1447,14 @@ impl<SS: SubsetSeq> ColumnLabels<SS> for CompactIntVector<3> where SbwtIndex<SS>
     fn label(&self, i: usize) -> usize { self.get(i) }
 }
 
-/// Whether the reverse complements of the k-mers of an index are in it too, as recorded in the
-/// index ([SbwtIndex::rev_comp_property]) and saved in its file. Queries search the forward
-/// orientation of each k-mer on a [RevCompProperty::Closed] or [RevCompProperty::Unknown] index,
-/// and both orientations on a [RevCompProperty::Disjoint] one.
+/// Whether the reverse complements of the k-mers of an index are in it too, as recorded with the
+/// index in [crate::sbwt_index_variant::SbwtIndexVariant] and saved in its file. Queries search the
+/// forward orientation of each k-mer on a [RevCompProperty::Closed] or [RevCompProperty::Unknown]
+/// index, and both orientations on a [RevCompProperty::Disjoint] one, unless the caller chooses
+/// ([crate::sbwt_index_variant::SbwtIndexVariant::searches_both_orientations]). The [SbwtIndex]
+/// itself does not know it: the builders tell it before they run (e.g.
+/// [crate::BitPackedKmerSortingMem::rev_comp_property]), and the set operations' results have the
+/// properties of [RevCompProperty::of_union] and the functions after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RevCompProperty {
     /// Nothing is known: the k-mers are those of the input, in its orientation (e.g. an index built
@@ -1483,6 +1468,53 @@ pub enum RevCompProperty {
     /// either orientation (a one-orientation index). A k-mer that is its own reverse complement
     /// (possible for even k) is there once.
     Disjoint,
+}
+
+impl RevCompProperty {
+    /// The property of the union ([crate::merge]) of indexes with properties `p1` and `p2`: Closed if
+    /// both are, Unknown otherwise. Not Disjoint even if both are, as one may have a k-mer and the
+    /// other its reverse complement (the check, [SbwtIndex::find_rev_comp_property], can tell).
+    pub fn of_union(p1: RevCompProperty, p2: RevCompProperty) -> RevCompProperty {
+        use RevCompProperty::*;
+        match (p1, p2) {
+            (Closed, Closed) => Closed,
+            _ => Unknown,
+        }
+    }
+
+    /// The property of the intersection ([crate::intersect]) of indexes with properties `p1` and
+    /// `p2`, a subset of both: Disjoint if either is; Closed if both are (with x, both have rc(x));
+    /// Unknown otherwise.
+    pub fn of_intersection(p1: RevCompProperty, p2: RevCompProperty) -> RevCompProperty {
+        use RevCompProperty::*;
+        if p1 == Disjoint || p2 == Disjoint {
+            Disjoint
+        } else if p1 == Closed && p2 == Closed {
+            Closed
+        } else {
+            Unknown
+        }
+    }
+
+    /// The property of the difference ([crate::difference]) of indexes with properties `p1` and
+    /// `p2`, a subset of the first: Disjoint if the first is; Closed if both are (x is removed iff
+    /// rc(x) is); Unknown otherwise.
+    pub fn of_difference(p1: RevCompProperty, p2: RevCompProperty) -> RevCompProperty {
+        use RevCompProperty::*;
+        if p1 == Disjoint {
+            Disjoint
+        } else if p1 == Closed && p2 == Closed {
+            Closed
+        } else {
+            Unknown
+        }
+    }
+
+    /// The property of a subset ([crate::filter]) of an index with property `p`: Disjoint if it is,
+    /// Unknown otherwise.
+    pub fn of_filter(p: RevCompProperty) -> RevCompProperty {
+        if p == RevCompProperty::Disjoint { RevCompProperty::Disjoint } else { RevCompProperty::Unknown }
+    }
 }
 
 /// The counts of [SbwtIndex::count_reverse_complements].

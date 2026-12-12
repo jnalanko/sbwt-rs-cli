@@ -312,10 +312,7 @@ impl SbwtIndexVariant {
 
     /// The index `index`, whose k-mers have the [RevCompProperty] `rev_comp`.
     pub fn new(index: SbwtIndexType, rev_comp: RevCompProperty) -> Self {
-        let mut variant = SbwtIndexVariant { index, rev_comp };
-        // Until the property is removed from SbwtIndex: kept the same in the wrapped index
-        forward!(mut variant, set_rev_comp_property(rev_comp));
-        variant
+        SbwtIndexVariant { index, rev_comp }
     }
 
     /// Whether a search with `both_orientations` looks up the queries in both orientations: as
@@ -485,10 +482,6 @@ mod tests {
                 }
             }
         }
-        // The property is part of equality
-        let mut marked = matrix.clone();
-        marked.set_rev_comp_property(RevCompProperty::Disjoint);
-        assert_ne!(marked, matrix);
     }
 
     // The orientations of the searches: Some(true) both, Some(false) forward only, None both on a
@@ -578,15 +571,14 @@ mod tests {
         for k in [5, 31] {
             for select in [false, true] {
                 let (matrix, _) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).build_select_support(select).run();
-                let rev_comp = matrix.rev_comp_property();
-                let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(matrix.clone()), rev_comp));
+                let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(matrix.clone()), RevCompProperty::Closed));
                 let expected = {
                     let (ss, n_kmers, k, c, lut) = matrix.into_parts();
-                    let mut expected = SbwtIndex::from_parts(SubsetInterleavedMatrix::new_from_bit_vectors(ss.into_bitvectors()), n_kmers, k, c, lut);
-                    expected.set_rev_comp_property(rev_comp);
-                    expected
+                    SbwtIndex::from_parts(SubsetInterleavedMatrix::new_from_bit_vectors(ss.into_bitvectors()), n_kmers, k, c, lut)
                 };
-                match SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap().index {
+                let loaded = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
+                assert_eq!(loaded.rev_comp, RevCompProperty::Closed);
+                match loaded.index {
                     SbwtIndexType::SubsetInterleavedMatrix(loaded) => {
                         assert!(!loaded.sbwt().has_select_support());
                         assert_eq!(loaded, expected, "k = {}, select = {}", k, select);
@@ -596,10 +588,10 @@ mod tests {
             }
             // The other types as with load
             let (interleaved, _) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).subset_seq::<SubsetInterleavedMatrix>().run();
-            let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(interleaved.clone()), interleaved.rev_comp_property()));
+            let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(interleaved.clone()), RevCompProperty::Closed));
             assert!(matches!(SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap().index, SbwtIndexType::SubsetInterleavedMatrix(loaded) if loaded == interleaved));
             let (correction_sets, _) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).subset_seq::<SubsetCorrectionSets>().run();
-            let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(correction_sets.clone()), correction_sets.rev_comp_property()));
+            let file = serialized(&SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(correction_sets.clone()), RevCompProperty::Closed));
             assert!(matches!(SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap().index, SbwtIndexType::SubsetCorrectionSets(loaded) if loaded == correction_sets));
         }
     }

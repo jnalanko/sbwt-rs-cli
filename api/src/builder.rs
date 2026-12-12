@@ -90,16 +90,16 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingDisk
     }
 
     /// Whether to add the reverse complement of the input sequences.
-    /// The index is then recorded as [RevCompProperty::Closed](crate::RevCompProperty::Closed).
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
     }
 
     /// Whether to build a one-orientation index: no reverse complements are added, and after
-    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation)
-    /// and recorded as [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint), so that
-    /// queries search both orientations of a k-mer. The property is saved with the index.
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
     ///
     /// The input must have every k-mer in one orientation only (for example unitigs from a
     /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
@@ -111,6 +111,15 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingDisk
     pub fn one_orientation(mut self, enable: bool) -> Self {
         self.one_orientation = enable;
         self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -184,7 +193,7 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingDisk
             sbwt.set_lookup_table(lut);
         }
 
-        set_built_rev_comp_property(&mut sbwt, self.add_rev_comp, self.one_orientation, self.n_threads);
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
 
         (sbwt, lcs, sufgroups)
     }
@@ -298,16 +307,16 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingMem<
     }
 
     /// Whether to add the reverse complement of the input sequences.
-    /// The index is then recorded as [RevCompProperty::Closed](crate::RevCompProperty::Closed).
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
     }
 
     /// Whether to build a one-orientation index: no reverse complements are added, and after
-    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation)
-    /// and recorded as [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint), so that
-    /// queries search both orientations of a k-mer. The property is saved with the index.
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
     ///
     /// The input must have every k-mer in one orientation only (for example unitigs from a
     /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
@@ -319,6 +328,15 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingMem<
     pub fn one_orientation(mut self, enable: bool) -> Self {
         self.one_orientation = enable;
         self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -391,7 +409,7 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingMem<
             sbwt.set_lookup_table(lut);
         }
 
-        set_built_rev_comp_property(&mut sbwt, self.add_rev_comp, self.one_orientation, self.n_threads);
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
 
         (sbwt, lcs, sufgroups)
     }
@@ -430,24 +448,30 @@ impl BitPackedKmerSortingMem<crate::util::FastXReader> {
 }
 
 /// The [RevCompProperty](crate::RevCompProperty) of a built index: Closed with the reverse
-/// complements added, Disjoint for a one-orientation build once the check
-/// ([SbwtIndex::check_one_orientation]) has passed, Unknown otherwise. Panics if the check fails.
-fn set_built_rev_comp_property<SS: SubsetSeq + Sync>(sbwt: &mut SbwtIndex<SS>, add_rev_comp: bool, one_orientation: bool, n_threads: usize) {
+/// complements added, Disjoint for a one-orientation build (checked by
+/// [check_built_one_orientation]), Unknown otherwise.
+fn built_rev_comp_property(add_rev_comp: bool, one_orientation: bool) -> crate::RevCompProperty {
     use crate::RevCompProperty;
-    let property = if add_rev_comp {
+    if add_rev_comp {
         RevCompProperty::Closed
     } else if one_orientation {
+        RevCompProperty::Disjoint
+    } else {
+        RevCompProperty::Unknown
+    }
+}
+
+/// For a one-orientation build, checks that the built index is Disjoint
+/// ([SbwtIndex::check_one_orientation]). Panics if the check fails.
+fn check_built_one_orientation<SS: SubsetSeq + Sync>(sbwt: &SbwtIndex<SS>, one_orientation: bool, n_threads: usize) {
+    if one_orientation {
         log::info!("Checking that no k-mer has its reverse complement in the index");
         let start_time = std::time::Instant::now();
         if let Err(e) = sbwt.check_one_orientation(n_threads) {
             panic!("The input does not give a one-orientation index: {}", e);
         }
         log::info!("One-orientation check finished in {:.2} seconds", start_time.elapsed().as_secs_f64());
-        RevCompProperty::Disjoint
-    } else {
-        RevCompProperty::Unknown
-    };
-    sbwt.set_rev_comp_property(property);
+    }
 }
 
 /// Wraps a [SeqStream] so that each sequence is sanitized (characters outside of the DNA
@@ -556,16 +580,16 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByBoundedSuffixSort
     }
 
     /// Whether to add the reverse complement of the input sequences.
-    /// The index is then recorded as [RevCompProperty::Closed](crate::RevCompProperty::Closed).
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
     }
 
     /// Whether to build a one-orientation index: no reverse complements are added, and after
-    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation)
-    /// and recorded as [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint), so that
-    /// queries search both orientations of a k-mer. The property is saved with the index.
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
     ///
     /// The input must have every k-mer in one orientation only (for example unitigs from a
     /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
@@ -577,6 +601,15 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByBoundedSuffixSort
     pub fn one_orientation(mut self, enable: bool) -> Self {
         self.one_orientation = enable;
         self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -647,7 +680,7 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByBoundedSuffixSort
             sbwt.set_lookup_table(lut);
         }
 
-        set_built_rev_comp_property(&mut sbwt, self.add_rev_comp, self.one_orientation, self.n_threads);
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
 
         (sbwt, lcs, sufgroups)
     }
@@ -767,16 +800,16 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByLibsais<IN, SS> {
     }
 
     /// Whether to add the reverse complement of the input sequences.
-    /// The index is then recorded as [RevCompProperty::Closed](crate::RevCompProperty::Closed).
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
     }
 
     /// Whether to build a one-orientation index: no reverse complements are added, and after
-    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation)
-    /// and recorded as [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint), so that
-    /// queries search both orientations of a k-mer. The property is saved with the index.
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
     ///
     /// The input must have every k-mer in one orientation only (for example unitigs from a
     /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
@@ -788,6 +821,15 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByLibsais<IN, SS> {
     pub fn one_orientation(mut self, enable: bool) -> Self {
         self.one_orientation = enable;
         self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -863,7 +905,7 @@ impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByLibsais<IN, SS> {
             sbwt.set_lookup_table(lut);
         }
 
-        set_built_rev_comp_property(&mut sbwt, self.add_rev_comp, self.one_orientation, self.n_threads);
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
 
         (sbwt, lcs, sufgroups)
     }
@@ -1092,8 +1134,8 @@ mod tests {
         }
     }
 
-    /// one_orientation(true) on every builder gives the index that the plain build gives, recorded
-    /// as Disjoint; add_rev_comp(true) records Closed, the plain build Unknown; a one-orientation
+    /// one_orientation(true) on every builder gives the index that the plain build gives, and the
+    /// builder tells Disjoint; add_rev_comp(true) Closed, the plain build Unknown; a one-orientation
     /// build of an input with both orientations of a k-mer panics.
     #[test]
     fn one_orientation_builds_and_marks() {
@@ -1102,24 +1144,24 @@ mod tests {
         let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| {
             crate::util::gen_random_dna_string(50 + 7 * i as usize, 777 + i)
         }).collect();
-        let (plain, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run();
-        assert_eq!(plain.rev_comp_property(), RevCompProperty::Unknown);
-        let mut expected = plain.clone();
-        expected.set_rev_comp_property(RevCompProperty::Disjoint);
-        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run().0.rev_comp_property(), RevCompProperty::Closed);
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).rev_comp_property(), RevCompProperty::Unknown);
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).rev_comp_property(), RevCompProperty::Closed);
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        assert_eq!(BitPackedKmerSortingDisk::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        assert_eq!(BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        let (expected, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run();
 
         let (mem, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run();
         let (disk, _) = BitPackedKmerSortingDisk::new_from_vecs(&seqs, k).one_orientation(true).temp_dir(&std::env::temp_dir()).run();
         let (bounded, _) = BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).one_orientation(true).run();
         let (with_sufgroups, _, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run_with_sufgroups();
         for built in [&mem, &disk, &bounded, &with_sufgroups] {
-            assert_eq!(built.rev_comp_property(), RevCompProperty::Disjoint);
             assert_eq!(*built, expected);
         }
         #[cfg(feature = "libsais")]
         {
+            assert_eq!(BuildByLibsais::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
             let (libsais, _) = BuildByLibsais::new_from_vecs(&seqs, k).one_orientation(true).run();
-            assert_eq!(libsais.rev_comp_property(), RevCompProperty::Disjoint);
             assert_eq!(libsais, expected);
         }
         // A piece in both orientations

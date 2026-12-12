@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::dbg::Dbg;
-use crate::{BitPackedKmerSortingDisk, FastXReader, LcsArray, OrientationSelectionStats, RevCompProperty, SbwtIndex, SeqStreamWithOrientations, SubsetSeq, Sufgroups};
+use crate::{BitPackedKmerSortingDisk, FastXReader, LcsArray, OrientationSelectionStats, SbwtIndex, SeqStreamWithOrientations, SubsetSeq, Sufgroups};
 
 /// Builds a one-orientation index from an existing index: half the k-mers of an index built with
 /// reverse complements; a k-mer whose reverse complement is not in the index is kept. Steps:
@@ -24,13 +24,13 @@ use crate::{BitPackedKmerSortingDisk, FastXReader, LcsArray, OrientationSelectio
 /// without building it in the type of the input first.
 ///
 /// If no k-mer of the index has its reverse complement in it, nothing is removed and nothing is
-/// built: the result is the input index, marked Disjoint, with select support (the unitig export
+/// built: the result is the input index, which is Disjoint, with select support (the unitig export
 /// needs it: built if the input had none, and kept). The temporary files are removed. With
 /// another output type ([RemoveRevComp::subset_seq]), the input is converted to it from its rows
 /// (with select support).
 ///
-/// An input index already marked Disjoint is trusted and returned at once, as it is: nothing is
-/// exported or checked, and the statistics are all zero ([RemoveRevCompStats::rebuilt] false).
+/// The result is always [crate::RevCompProperty::Disjoint]. An input that is known to be Disjoint
+/// already need not be given: the caller skips it (the index does not know its property).
 ///
 /// ```ignore
 /// let result = sbwt::RemoveRevComp::new(index).sufgroups(bv).n_threads(16).mem_gb(32).temp_dir("tmp").run();
@@ -137,11 +137,6 @@ impl<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static
         let Self { mut index, sufgroups, n_threads, mem_gb, temp_dir, build_lcs, build_sufgroups, output_type: _ } = self;
         let (k, precalc_length, n_kmers_in) = (index.k(), index.get_lookup_table().prefix_length, index.n_kmers());
         let tag = format!("{}-{:p}", std::process::id(), &index as *const _);
-        if index.rev_comp_property() == RevCompProperty::Disjoint {
-            log::info!("The index is marked as a one-orientation index (Disjoint): nothing to remove");
-            let stats = RemoveRevCompStats { selection: OrientationSelectionStats::default(), rebuilt: false, n_reversed: 0, t_export: 0.0, t_select: 0.0, t_reorient: 0.0, t_build: 0.0 };
-            return RemoveRevCompResult { index: into_type(index), lcs: None, sufgroups: None, stats };
-        }
 
         // 1. The unitigs, with the suffix-group bit vector of the index
         let t = std::time::Instant::now();
@@ -185,7 +180,6 @@ impl<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static
         // Nothing to remove
         if selection.n_kmers_out == n_kmers_in {
             log::info!("No k-mer has its reverse complement in the index: nothing to remove");
-            index.set_rev_comp_property(RevCompProperty::Disjoint);
             let stats = RemoveRevCompStats { selection, rebuilt: false, n_reversed: 0, t_export, t_select, t_reorient: 0.0, t_build: 0.0 };
             return RemoveRevCompResult { index: into_type(index), lcs: None, sufgroups: None, stats };
         }
@@ -254,7 +248,7 @@ fn export_unitigs<SS: SubsetSeq + Send + Sync, W: Write + Send>(dbg: &Dbg<SS>, o
 }
 
 // The index in the subset sequence type T: as it is if T is its type, otherwise converted from its
-// rows, with the same C array, prefix lookup table and RevCompProperty, and select support if
+// rows, with the same C array and prefix lookup table, and select support if
 // it had it.
 fn into_type<SS: SubsetSeq + 'static, T: SubsetSeq + 'static>(index: SbwtIndex<SS>) -> SbwtIndex<T> {
     let index: Box<dyn std::any::Any> = Box::new(index);
@@ -262,7 +256,6 @@ fn into_type<SS: SubsetSeq + 'static, T: SubsetSeq + 'static>(index: SbwtIndex<S
         Ok(same) => *same,
         Err(index) => {
             let index = *index.downcast::<SbwtIndex<SS>>().unwrap();
-            let property = index.rev_comp_property();
             log::info!("Converting the index to the output type");
             let (ss, n_kmers, k, c_array, prefix_lookup_table) = index.into_parts();
             let had_select = ss.has_select_support();
@@ -270,9 +263,7 @@ fn into_type<SS: SubsetSeq + 'static, T: SubsetSeq + 'static>(index: SbwtIndex<S
             if had_select {
                 converted.build_select();
             }
-            let mut index = SbwtIndex::<T>::from_parts(converted, n_kmers, k, c_array, prefix_lookup_table);
-            index.set_rev_comp_property(property);
-            index
+            SbwtIndex::<T>::from_parts(converted, n_kmers, k, c_array, prefix_lookup_table)
         }
     }
 }
@@ -283,8 +274,7 @@ mod tests {
     use crate::BitPackedKmerSortingMem;
 
     // From an index with reverse complements: one k-mer of every pair, Disjoint, the k-mers of
-    // the input in one orientation; from a one-orientation index: the input, marked; from an
-    // index marked Disjoint: the input as it is.
+    // the input in one orientation; from a one-orientation index: the input.
     #[test]
     fn remove_revcomp_keeps_one_orientation() {
         let k = 21;
@@ -296,7 +286,6 @@ mod tests {
         let result = RemoveRevComp::new(full.clone()).n_threads(2).mem_gb(1).temp_dir(&temp).build_sufgroups(true).run();
         assert!(result.stats.rebuilt);
         assert_eq!(2 * result.index.n_kmers(), n_full);
-        assert_eq!(result.index.rev_comp_property(), RevCompProperty::Disjoint);
         assert!(result.index.check_one_orientation(2).is_ok());
         assert_eq!(result.sufgroups.as_ref().unwrap().len(), result.index.n_sets());
         // Every k-mer of the full index is in the result in one orientation
@@ -304,36 +293,24 @@ mod tests {
         full.visit_all_kmers(|x| kmers.push(x.to_vec()));
         let slices: Vec<&[u8]> = kmers.iter().map(|x| x.as_slice()).collect();
         assert!(result.index.lookup_kmers(&slices, true).iter().all(|r| r[0].is_some()));
-        // Nothing to remove: the input, marked
-        let mut unmarked = result.index.clone();
-        unmarked.set_rev_comp_property(RevCompProperty::Unknown);
-        let again = RemoveRevComp::new(unmarked).n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        // Nothing to remove: the input
+        let again = RemoveRevComp::new(result.index.clone()).n_threads(2).mem_gb(1).temp_dir(&temp).run();
         assert!(!again.stats.rebuilt);
         assert_eq!(again.stats.selection.n_kmers_in, result.index.n_kmers());
         let mut expected = result.index.clone();
         expected.build_select(); // The input is returned with select support
         assert_eq!(again.index.sbwt, expected.sbwt);
-        assert_eq!(again.index.rev_comp_property(), RevCompProperty::Disjoint);
-        // Marked Disjoint: returned at once, as it is
-        let marked = RemoveRevComp::new(result.index.clone()).n_threads(2).mem_gb(1).temp_dir(&temp).run();
-        assert!(!marked.stats.rebuilt);
-        assert_eq!(marked.stats.selection, OrientationSelectionStats::default());
-        assert_eq!(marked.index.sbwt, result.index.sbwt);
         // Built directly in another subset sequence type (the unitigs come in any order, so the
         // orientations kept may differ from those of the first run): one k-mer of every pair
         let other = RemoveRevComp::new(full.clone()).subset_seq::<crate::SubsetInterleavedMatrix>().n_threads(2).mem_gb(1).temp_dir(&temp).run();
         assert!(other.stats.rebuilt);
-        assert_eq!(other.index.rev_comp_property(), RevCompProperty::Disjoint);
         assert_eq!(2 * other.index.n_kmers(), n_full);
         assert!(other.index.check_one_orientation(2).is_ok());
         assert!(other.index.lookup_kmers(&slices, true).iter().all(|r| r[0].is_some()));
         let converted: SbwtIndex<crate::SubsetInterleavedMatrix> = into_type(result.index.clone());
-        // Nothing to remove, another output type: the input converted, marked, with select support
-        let mut unmarked = result.index.clone();
-        unmarked.set_rev_comp_property(RevCompProperty::Unknown);
-        let again = RemoveRevComp::new(unmarked).subset_seq::<crate::SubsetInterleavedMatrix>().n_threads(2).mem_gb(1).temp_dir(&temp).run();
+        // Nothing to remove, another output type: the input converted, with select support
+        let again = RemoveRevComp::new(result.index.clone()).subset_seq::<crate::SubsetInterleavedMatrix>().n_threads(2).mem_gb(1).temp_dir(&temp).run();
         assert!(!again.stats.rebuilt);
-        assert_eq!(again.index.rev_comp_property(), RevCompProperty::Disjoint);
         assert!(again.index.sbwt().has_select_support());
         assert_eq!(again.index.sbwt.clone().into_bitvectors(), converted.sbwt.clone().into_bitvectors());
         assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "temporary files left");

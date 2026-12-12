@@ -74,17 +74,6 @@ impl sbwt::SeqStream for MyMultiFileSeqReader {
     }
 }
 
-// The index with the RevCompProperty that its SbwtIndex records. Until the property is removed
-// from SbwtIndex, the builders and set operations record it there.
-fn variant_of(index: SbwtIndexType) -> SbwtIndexVariant {
-    let rev_comp = match &index {
-        SbwtIndexType::SubsetMatrix(sbwt) => sbwt.rev_comp_property(),
-        SbwtIndexType::SubsetCorrectionSets(sbwt) => sbwt.rev_comp_property(),
-        SbwtIndexType::SubsetInterleavedMatrix(sbwt) => sbwt.rev_comp_property(),
-    };
-    SbwtIndexVariant::new(index, rev_comp)
-}
-
 /// Loads an SBWT index from `path`, either in the native Rust format, or, if `cpp_format` is
 /// set, in the format used by the C++ API (which only supports the plain matrix representation).
 fn load_index(path: &std::path::Path, cpp_format: bool) -> SbwtIndexVariant {
@@ -234,20 +223,22 @@ fn read_lines(path: &PathBuf) -> Vec<PathBuf> {
 #[allow(non_snake_case)]
 // Runs the construction algorithm chosen in the arguments of the build command, building
 // subset sequence type SS, and the suffix group marks if --build-sufgroups is given.
-fn run_builder<SS: SubsetSeq + Send + Sync>(matches: &clap::ArgMatches, reader: Box<dyn crate::SeqStream + Send>) -> (SbwtIndex<SS>, Option<LcsArray>, Option<Sufgroups>) {
+fn run_builder<SS: SubsetSeq + Send + Sync>(matches: &clap::ArgMatches, reader: Box<dyn crate::SeqStream + Send>) -> (SbwtIndex<SS>, Option<LcsArray>, Option<Sufgroups>, RevCompProperty) {
     let build_lcs = matches.get_flag("build-lcs");
     let build_sufgroups = matches.get_flag("build-sufgroups");
-    // run_with_sufgroups if the marks are wanted, run otherwise
+    // run_with_sufgroups if the marks are wanted, run otherwise; with the RevCompProperty that the
+    // builder gives the index
     macro_rules! run {
-        ($builder:expr) => {
+        ($builder:expr) => {{
+            let rev_comp = $builder.rev_comp_property();
             if build_sufgroups {
                 let (sbwt, lcs, sufgroups) = $builder.run_with_sufgroups();
-                (sbwt, lcs, Some(sufgroups))
+                (sbwt, lcs, Some(sufgroups), rev_comp)
             } else {
                 let (sbwt, lcs) = $builder.run();
-                (sbwt, lcs, None)
+                (sbwt, lcs, None, rev_comp)
             }
-        };
+        }};
     }
     let k = *matches.get_one::<usize>("k").unwrap();
     let mem_gb = *matches.get_one::<usize>("mem-gb").unwrap();
@@ -350,16 +341,16 @@ fn build_command(matches: &clap::ArgMatches){
     // k-mer), the empty output file opened above is removed before the panic continues.
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match index_type.as_str() {
         "bit_matrix" => {
-            let (sbwt, lcs, sufgroups) = run_builder::<SubsetMatrix>(matches, reader);
-            (variant_of(SbwtIndexType::SubsetMatrix(sbwt)), lcs, sufgroups)
+            let (sbwt, lcs, sufgroups, rev_comp) = run_builder::<SubsetMatrix>(matches, reader);
+            (SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(sbwt), rev_comp), lcs, sufgroups)
         },
         "correction_sets" => {
-            let (sbwt, lcs, sufgroups) = run_builder::<SubsetCorrectionSets>(matches, reader);
-            (variant_of(SbwtIndexType::SubsetCorrectionSets(sbwt)), lcs, sufgroups)
+            let (sbwt, lcs, sufgroups, rev_comp) = run_builder::<SubsetCorrectionSets>(matches, reader);
+            (SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(sbwt), rev_comp), lcs, sufgroups)
         },
         "interleaved_matrix" => {
-            let (sbwt, lcs, sufgroups) = run_builder::<SubsetInterleavedMatrix>(matches, reader);
-            (variant_of(SbwtIndexType::SubsetInterleavedMatrix(sbwt)), lcs, sufgroups)
+            let (sbwt, lcs, sufgroups, rev_comp) = run_builder::<SubsetInterleavedMatrix>(matches, reader);
+            (SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(sbwt), rev_comp), lcs, sufgroups)
         },
         t => unreachable!("Unknown index type {}", t),
     }));
@@ -493,7 +484,7 @@ fn build_from_kmers_on_disk_command(matches: &clap::ArgMatches){
     log::info!("Serializing");
 
     let sbwt_kmers = sbwt.n_kmers();
-    let sbwt_bytes = variant_of(SbwtIndexType::SubsetMatrix(sbwt)).serialize(&mut sbwt_out).unwrap();
+    let sbwt_bytes = SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(sbwt), RevCompProperty::Unknown).serialize(&mut sbwt_out).unwrap();
     log::info!("Wrote sbwt index: {} bytes ({:.2} bits / k-mer)", sbwt_bytes, sbwt_bytes as f64 * 8.0 / sbwt_kmers as f64);
 
     if let Some(lcs) = lcs{
@@ -1048,6 +1039,14 @@ fn run_merge<SS: SubsetSeq + Send + Sync>(index1: SbwtIndex<SS>, index2: SbwtInd
     }
 }
 
+// The set operations compare k-mers as strings: on one-orientation indexes, a k-mer in one index
+// and its reverse complement in the other would count as different k-mers. Panics if either index
+// is Disjoint.
+fn refuse_disjoint(index1: &SbwtIndexVariant, index2: &SbwtIndexVariant) {
+    assert!(index1.rev_comp != RevCompProperty::Disjoint && index2.rev_comp != RevCompProperty::Disjoint,
+        "set operations on one-orientation (Disjoint) indexes are not supported yet");
+}
+
 fn merge_command(matches: &clap::ArgMatches) {
 
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
@@ -1065,24 +1064,27 @@ fn merge_command(matches: &clap::ArgMatches) {
     let index1 = load_index(sbwt1_path, cpp_format);
     let index2 = load_index(sbwt2_path, cpp_format);
 
+    refuse_disjoint(&index1, &index2);
+    let rev_comp = RevCompProperty::of_union(index1.rev_comp, index2.rev_comp);
+
     // To avoid variants^2 match arms, we require that both indices have the same SubsetSeq implementation.
     match (index1.index, index2.index) {
         (SbwtIndexType::SubsetMatrix(sbwt1), SbwtIndexType::SubsetMatrix(sbwt2)) => {
             let merged = run_merge(sbwt1, sbwt2, low_ram, keep_redundant_dummies, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetMatrix(merged)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(merged), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetCorrectionSets(sbwt1), SbwtIndexType::SubsetCorrectionSets(sbwt2)) => {
             let merged = run_merge(sbwt1, sbwt2, low_ram, keep_redundant_dummies, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetCorrectionSets(merged)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(merged), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetInterleavedMatrix(sbwt1), SbwtIndexType::SubsetInterleavedMatrix(sbwt2)) => {
             let merged = run_merge(sbwt1, sbwt2, low_ram, keep_redundant_dummies, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetInterleavedMatrix(merged)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(merged), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         _ => {
@@ -1118,24 +1120,27 @@ fn intersect_command(matches: &clap::ArgMatches) {
     index1.build_select();
     let index2 = load_index(sbwt2_path, cpp_format);
 
+    refuse_disjoint(&index1, &index2);
+    let rev_comp = RevCompProperty::of_intersection(index1.rev_comp, index2.rev_comp);
+
     // To avoid variants^2 match arms, we require that both indices have the same SubsetSeq implementation.
     match (index1.index, index2.index) {
         (SbwtIndexType::SubsetMatrix(sbwt1), SbwtIndexType::SubsetMatrix(sbwt2)) => {
             let result = run_intersect(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetMatrix(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetCorrectionSets(sbwt1), SbwtIndexType::SubsetCorrectionSets(sbwt2)) => {
             let result = run_intersect(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetCorrectionSets(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetInterleavedMatrix(sbwt1), SbwtIndexType::SubsetInterleavedMatrix(sbwt2)) => {
             let result = run_intersect(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetInterleavedMatrix(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         _ => {
@@ -1169,24 +1174,27 @@ fn difference_command(matches: &clap::ArgMatches) {
     index1.build_select(); // Required for difference
     let index2 = load_index(sbwt2_path, cpp_format);
 
+    refuse_disjoint(&index1, &index2);
+    let rev_comp = RevCompProperty::of_difference(index1.rev_comp, index2.rev_comp);
+
     // To avoid variants^2 match arms, we require that both indices have the same SubsetSeq implementation.
     match (index1.index, index2.index) {
         (SbwtIndexType::SubsetMatrix(sbwt1), SbwtIndexType::SubsetMatrix(sbwt2)) => {
             let result = run_difference(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetMatrix(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetCorrectionSets(sbwt1), SbwtIndexType::SubsetCorrectionSets(sbwt2)) => {
             let result = run_difference(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetCorrectionSets(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetCorrectionSets(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         (SbwtIndexType::SubsetInterleavedMatrix(sbwt1), SbwtIndexType::SubsetInterleavedMatrix(sbwt2)) => {
             let result = run_difference(sbwt1, sbwt2, low_ram, n_threads);
             log::info!("Serializing to {}", sbwt_outfile.display());
-            variant_of(SbwtIndexType::SubsetInterleavedMatrix(result)).serialize(&mut out).unwrap();
+            SbwtIndexVariant::new(SbwtIndexType::SubsetInterleavedMatrix(result), rev_comp).serialize(&mut out).unwrap();
             log::info!("Finished");
         },
         _ => {
@@ -1217,6 +1225,8 @@ fn jaccard_command(matches: &clap::ArgMatches) {
     // Read sbwts
     let index1 = load_index(sbwt1_path, cpp_format);
     let index2 = load_index(sbwt2_path, cpp_format);
+
+    refuse_disjoint(&index1, &index2);
 
     // To avoid variants^2 match arms, we require that both indices have the same SubsetSeq implementation.
     match (index1.index, index2.index) {
@@ -1576,10 +1586,11 @@ fn remove_revcomp_command(matches: &clap::ArgMatches) {
     let sbwt_out = BufWriter::new(File::create(&sbwt_path).unwrap()); // Open already here to fail early if problems
     let index = load_index(indexfile, false);
     // We unwrap the enum here because Dbg<...> needs a concrete SubsetSeq type
+    let rev_comp = index.rev_comp;
     let written = match index.index {
-        SbwtIndexType::SubsetMatrix(sbwt) => remove_revcomp_to_type(sbwt, matches, indexfile, &out_prefix, sbwt_out),
-        SbwtIndexType::SubsetCorrectionSets(sbwt) => remove_revcomp_to_type(sbwt, matches, indexfile, &out_prefix, sbwt_out),
-        SbwtIndexType::SubsetInterleavedMatrix(sbwt) => remove_revcomp_to_type(sbwt, matches, indexfile, &out_prefix, sbwt_out),
+        SbwtIndexType::SubsetMatrix(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
+        SbwtIndexType::SubsetCorrectionSets(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
+        SbwtIndexType::SubsetInterleavedMatrix(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
     };
     if !written {
         let _ = std::fs::remove_file(&sbwt_path);
@@ -1587,12 +1598,12 @@ fn remove_revcomp_command(matches: &clap::ArgMatches) {
 }
 
 // remove_revcomp with the output type of --type.
-fn remove_revcomp_to_type<SS: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, matches: &clap::ArgMatches, indexfile: &Path, out_prefix: &Path, sbwt_out: BufWriter<File>) -> bool {
+fn remove_revcomp_to_type<SS: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, rev_comp: RevCompProperty, matches: &clap::ArgMatches, indexfile: &Path, out_prefix: &Path, sbwt_out: BufWriter<File>) -> bool {
     // The type strings are validated by clap
     match matches.get_one::<String>("type").unwrap().as_str() {
-        "bit_matrix" => remove_revcomp::<SS, SubsetMatrix>(sbwt, SbwtIndexType::SubsetMatrix, matches, indexfile, out_prefix, sbwt_out),
-        "correction_sets" => remove_revcomp::<SS, SubsetCorrectionSets>(sbwt, SbwtIndexType::SubsetCorrectionSets, matches, indexfile, out_prefix, sbwt_out),
-        "interleaved_matrix" => remove_revcomp::<SS, SubsetInterleavedMatrix>(sbwt, SbwtIndexType::SubsetInterleavedMatrix, matches, indexfile, out_prefix, sbwt_out),
+        "bit_matrix" => remove_revcomp::<SS, SubsetMatrix>(sbwt, rev_comp, SbwtIndexType::SubsetMatrix, matches, indexfile, out_prefix, sbwt_out),
+        "correction_sets" => remove_revcomp::<SS, SubsetCorrectionSets>(sbwt, rev_comp, SbwtIndexType::SubsetCorrectionSets, matches, indexfile, out_prefix, sbwt_out),
+        "interleaved_matrix" => remove_revcomp::<SS, SubsetInterleavedMatrix>(sbwt, rev_comp, SbwtIndexType::SubsetInterleavedMatrix, matches, indexfile, out_prefix, sbwt_out),
         t => panic!("unknown index type {}", t),
     }
 }
@@ -1601,7 +1612,7 @@ fn remove_revcomp_to_type<SS: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex
 // from index.sufgroups, else from index.lcs, else computed; the new index is built in the type T of
 // --type (`wrap` puts it into the enum).
 // Returns whether an index was written.
-fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, wrap: fn(SbwtIndex<T>) -> SbwtIndexType, matches: &clap::ArgMatches,
+fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, rev_comp: RevCompProperty, wrap: fn(SbwtIndex<T>) -> SbwtIndexType, matches: &clap::ArgMatches,
         indexfile: &Path, out_prefix: &Path, mut sbwt_out: BufWriter<File>) -> bool {
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
     let mem_gb = *matches.get_one::<usize>("mem-gb").unwrap();
@@ -1610,7 +1621,7 @@ fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + S
     let build_sufgroups = matches.get_flag("build-sufgroups");
     let total_start = std::time::Instant::now();
     let (k, precalc_length, n_kmers_in, n_sets_in) = (sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
-    let marked = sbwt.rev_comp_property() == RevCompProperty::Disjoint;
+    let marked = rev_comp == RevCompProperty::Disjoint;
     let dummy_share = |n_kmers: usize, n_sets: usize| 100.0 * (n_sets - n_kmers) as f64 / n_kmers.max(1) as f64;
     log::info!("Input index: k = {}, {} k-mers, {} dummy sets ({:.2}% of the k-mers), prefix lookup table length {}{}",
         k, n_kmers_in, n_sets_in - n_kmers_in, dummy_share(n_kmers_in, n_sets_in), precalc_length,

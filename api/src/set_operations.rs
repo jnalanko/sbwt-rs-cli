@@ -128,66 +128,61 @@ mod tests {
         
     }
 
-    /// The RevCompProperty of the result of a set operation: Closed when both inputs are Closed (of a
-    /// filter: never); Disjoint for a filter of a Disjoint index; otherwise Unknown. The operations on
-    /// two indexes do not support Disjoint inputs (see disjoint_inputs_not_supported_yet).
+    /// The RevCompProperty of the result of a set operation (RevCompProperty::of_union and the
+    /// functions after it): Closed when both inputs are Closed (of a filter: never); Disjoint for an
+    /// intersection with a Disjoint index and for a difference or filter of one; otherwise Unknown.
+    /// Each is what the check finds on the result, where it is not Unknown.
     #[test]
     fn rev_comp_property_of_results() {
-        use crate::RevCompProperty::*;
+        use crate::RevCompProperty::{self, *};
         let k = 21;
         let seq1 = crate::util::gen_random_dna_string(300, 41);
         let mut seq2 = seq1[100..].to_vec();
         seq2.extend(crate::util::gen_random_dna_string(200, 42));
-        let build = |seq: &[u8], p: crate::RevCompProperty| {
+        let build = |seq: &[u8], p: RevCompProperty| {
             let input = [seq];
             let b = BitPackedKmerSortingMem::new_from_slices(&input, k).build_select_support(true);
-            let index = match p {
-                Unknown => b.run().0,
-                Closed => b.add_rev_comp(true).run().0,
-                Disjoint => b.one_orientation(true).run().0,
+            let b = match p {
+                Unknown => b,
+                Closed => b.add_rev_comp(true),
+                Disjoint => b.one_orientation(true),
             };
-            assert_eq!(index.rev_comp_property(), p);
-            index
+            assert_eq!(b.rev_comp_property(), p);
+            b.run().0
         };
-        let all = [Unknown, Closed];
+        // The property predicted, as the check finds it on the result unless Unknown
+        let check = |result: &SbwtIndex<SubsetMatrix>, predicted: RevCompProperty, what: &str| {
+            if predicted != Unknown {
+                assert_eq!(result.find_rev_comp_property(2, None), predicted, "{}", what);
+            }
+        };
+        let all = [Unknown, Closed, Disjoint];
         for p1 in all {
             for p2 in all {
                 let (a, b) = (build(&seq1, p1), build(&seq2, p2));
                 let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
-                let expected = if (p1, p2) == (Closed, Closed) { Closed } else { Unknown };
-                assert_eq!(merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), expected, "{:?} {:?}", p1, p2);
-                assert_eq!(merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2).rev_comp_property(), expected);
-                assert_eq!(intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), expected, "{:?} {:?}", p1, p2);
-                assert_eq!(difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap().rev_comp_property(), expected, "{:?} {:?}", p1, p2);
+                let what = format!("{:?} {:?}", p1, p2);
+                check(&merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2), RevCompProperty::of_union(p1, p2), &what);
+                check(&merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2), RevCompProperty::of_union(p1, p2), &what);
+                check(&intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap(), RevCompProperty::of_intersection(p1, p2), &what);
+                check(&difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap(), RevCompProperty::of_difference(p1, p2), &what);
             }
-        }
-        for p in [Unknown, Closed, Disjoint] {
-            let a = build(&seq1, p);
+            let a = build(&seq1, p1);
             let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
-            assert_eq!(filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap().rev_comp_property(), if p == Disjoint { Disjoint } else { Unknown });
+            check(&filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap(), RevCompProperty::of_filter(p1), &format!("filter {:?}", p1));
         }
-    }
-
-    // The set operations on two indexes panic if either is one-orientation (Disjoint), already when
-    // the merge interleaving is computed.
-    #[test]
-    fn disjoint_inputs_not_supported_yet() {
-        use crate::RevCompProperty::*;
-        let k = 21;
-        let seq1 = crate::util::gen_random_dna_string(300, 41);
-        let seq2 = crate::util::gen_random_dna_string(300, 42);
-        let build = |seq: &[u8], one_orientation: bool| {
-            let input = [seq];
-            let b = BitPackedKmerSortingMem::new_from_slices(&input, k);
-            if one_orientation { b.one_orientation(true).run().0 } else { b.add_rev_comp(true).run().0 }
-        };
-        for (d1, d2) in [(true, false), (false, true), (true, true)] {
-            let (a, b) = (build(&seq1, d1), build(&seq2, d2));
-            assert_eq!(a.rev_comp_property() == Disjoint, d1);
-            let result = std::panic::catch_unwind(|| MergeInterleaving::new(&a, &b, false, 2));
-            let message = result.err().map(|e| e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default());
-            assert!(message.is_some_and(|m| m.contains("not supported yet")), "{} {}", d1, d2);
-        }
+        // The rules themselves
+        assert_eq!(RevCompProperty::of_union(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_union(Disjoint, Disjoint), Unknown);
+        assert_eq!(RevCompProperty::of_union(Closed, Unknown), Unknown);
+        assert_eq!(RevCompProperty::of_intersection(Unknown, Disjoint), Disjoint);
+        assert_eq!(RevCompProperty::of_intersection(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_intersection(Closed, Unknown), Unknown);
+        assert_eq!(RevCompProperty::of_difference(Disjoint, Closed), Disjoint);
+        assert_eq!(RevCompProperty::of_difference(Unknown, Disjoint), Unknown);
+        assert_eq!(RevCompProperty::of_difference(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_filter(Disjoint), Disjoint);
+        assert_eq!(RevCompProperty::of_filter(Closed), Unknown);
     }
 
     // ── Merge helpers ──────────────────────────────────────────────────
