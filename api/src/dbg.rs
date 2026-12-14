@@ -1,6 +1,6 @@
 //! de Bruijn graph operations using [SbwtIndex].
 
-use crate::{atomic_bitmap::AtomicBitmap, sbwt::SbwtIndex};
+use crate::{atomic_bitmap::AtomicBitmap, sbwt::SbwtIndex, Sufgroups};
 use crate::subsetseq::SubsetSeq;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Release};
@@ -58,7 +58,7 @@ use bitvec::bitvec;
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Dbg<'a, SS: SubsetSeq + Send + Sync> {
     sbwt: &'a SbwtIndex<SS>,
-    k_minus_1_marks: bitvec::vec::BitVec,
+    k_minus_1_marks: Sufgroups, // Owned here; lent out with Dbg::sufgroups
     dummy_marks: bitvec::vec::BitVec,
 }
 
@@ -173,7 +173,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         assert_eq!(k_minus_1_marks.len(), sbwt.n_sets());
         log::info!("Marking dummy nodes");
         let dummy_marks = Self::mark_dummies(sbwt);
-        Self{sbwt, k_minus_1_marks, dummy_marks}
+        Self{sbwt, k_minus_1_marks: Sufgroups::new(k_minus_1_marks), dummy_marks}
     }
 
     /// Push the k-mer string of the node to the given buffer.
@@ -209,7 +209,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         match self.follow_inedge(node, 0) {
             Some(v) => {
                 let s = v.id; // This is the smallest non-dummy in-neighbor
-                let e = Self::next_1_bit(&self.k_minus_1_marks, s + 1);
+                let e = Self::next_1_bit(self.k_minus_1_marks.marks(), s + 1);
                 e - s
             },
             None => 0,
@@ -219,7 +219,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     // Returns the colex rank of the smallest k-mer (possibly dummy)
     // that has the same suffix of length (k-1) as the given colex position (possibly dummy)
     fn get_suffix_group_start(&self, mut colex: usize) -> usize {
-        while !self.k_minus_1_marks[colex] { // index 0 is always marked so we're good
+        while !self.k_minus_1_marks.marks()[colex] { // index 0 is always marked so we're good
             colex -= 1;
         }
         colex
@@ -249,7 +249,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         let inlabel = self.get_last_character(node);
         if let Some(v) = self.sbwt.inverse_lf_step(node.id) { // Predecessor
             let vrep = self.get_suffix_group_start(v);
-            let end = Self::next_1_bit(&self.k_minus_1_marks, vrep+1);
+            let end = Self::next_1_bit(self.k_minus_1_marks.marks(), vrep+1);
             (vrep..end).filter(|&i| !self.dummy_marks[i]).for_each(|i|{
                 output.push((Node{id: i}, inlabel));
             });
@@ -301,7 +301,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         // Inverse lf step always takes us to a suffix group start
         let vrep = v;
 
-        let end = Self::next_1_bit(&self.k_minus_1_marks, vrep+1);
+        let end = Self::next_1_bit(self.k_minus_1_marks.marks(), vrep+1);
         let mut non_dummies = 0_usize;
 
         // Return the position of the 0-bit with rank in_edge_number in the range
@@ -404,7 +404,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         // ^ Unwrap is okay because v is a Node, so it's not the root of the SBWT tree.
 
         let mut s = self.get_suffix_group_start(predecessor);
-        let e = Self::next_1_bit(&self.k_minus_1_marks, s+1);
+        let e = Self::next_1_bit(self.k_minus_1_marks.marks(), s+1);
         if self.dummy_marks[s] { 
             s += 1 
         } // Skip over dummy (if there is a dummy predecessor, there can be only one).
@@ -471,7 +471,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
             if outdegree != 1 {
                 break;
             }
-            let group_end = Self::next_1_bit(&self.k_minus_1_marks, group_start + 1);
+            let group_end = Self::next_1_bit(self.k_minus_1_marks.marks(), group_start + 1);
             let u_indegree = group_end - group_start - self.dummy_marks[group_start] as usize;
             let u = Node{id: self.sbwt.lf_step(group_start, out_char)};
             if u != v0 && u_indegree == 1 {
@@ -491,6 +491,13 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// One bit per node, set for the first node of each (k-1)-suffix group: the groups that
     /// [filter](crate::filter) takes as `group_starts`.
     pub fn k_minus_1_marks(&self) -> &bitvec::vec::BitVec {
+        self.k_minus_1_marks.marks()
+    }
+
+    /// The same bits as [Dbg::k_minus_1_marks], as the suffix-group bit vector that
+    /// [KmerLookupIndex](crate::KmerLookupIndex) and the other searches take: borrowed from the
+    /// graph, so that a lookup index and the graph can exist at the same time without a copy.
+    pub fn sufgroups(&self) -> &Sufgroups {
         &self.k_minus_1_marks
     }
 
@@ -508,7 +515,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// [dummy marks](Dbg::dummy_marks), releasing the borrow of the SBWT. [Dbg::from_marks] puts
     /// it back together.
     pub fn into_marks(self) -> (bitvec::vec::BitVec, bitvec::vec::BitVec) {
-        (self.k_minus_1_marks, self.dummy_marks)
+        (self.k_minus_1_marks.into_marks(), self.dummy_marks)
     }
 
     /// Like [Dbg::new_with_k_minus_1_marks], with the dummy marks given too: both as
@@ -517,7 +524,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     pub fn from_marks(sbwt: &'a SbwtIndex<SS>, k_minus_1_marks: bitvec::vec::BitVec, dummy_marks: bitvec::vec::BitVec) -> Self {
         assert_eq!(k_minus_1_marks.len(), sbwt.n_sets());
         assert_eq!(dummy_marks.len(), sbwt.n_sets());
-        Self{sbwt, k_minus_1_marks, dummy_marks}
+        Self{sbwt, k_minus_1_marks: Sufgroups::new(k_minus_1_marks), dummy_marks}
     }
 
 }
@@ -595,6 +602,32 @@ mod tests {
         }
     }
 
+    // A KmerLookupIndex borrows the suffix-group bit vector of the graph (the same bits, not a
+    // copy) while the graph is in use, and finds what SbwtIndex::search finds.
+    #[test]
+    fn lookup_index_borrows_the_sufgroups() {
+        let k = 15;
+        let seqs: Vec<Vec<u8>> = (0..4_u64).map(|i| util::gen_random_dna_string(300, 40 + i)).collect();
+        let (mut sbwt, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run();
+        sbwt.build_select();
+        let dbg = Dbg::new(&sbwt, None, 2);
+        let lookup = crate::KmerLookupIndex::new(dbg.sbwt(), dbg.sufgroups(), false);
+        assert!(std::ptr::eq(lookup.sufgroups.marks(), dbg.k_minus_1_marks()));
+        let mut queries: Vec<Vec<u8>> = seqs.iter().map(|s| s[10..200].to_vec()).collect();
+        queries.push(util::gen_random_dna_string(100, 9));
+        let slices: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
+        let result = lookup.streaming_search(&slices);
+        for (query, ranks) in slices.iter().zip(result.iter()) {
+            let expected: Vec<Option<usize>> = query.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect();
+            assert_eq!(*ranks, expected);
+        }
+        // The graph is still usable next to the lookup index
+        let mut fasta = Vec::new();
+        dbg.parallel_export_unitigs(&mut fasta, 2);
+        assert!(!fasta.is_empty());
+        assert_eq!(dbg.sufgroups().len(), sbwt.n_sets());
+    }
+
     #[test]
     fn k_minus_1_marks_with_and_without_lcs() {
         // Over 200 000 nodes: several parallel chunks of the column inversion
@@ -607,9 +640,9 @@ mod tests {
         let with_lcs = Dbg::new(&sbwt, lcs.as_ref(), 2);
         for n_threads in [1, 3] {
             let without_lcs = Dbg::new(&sbwt, None, n_threads);
-            assert_eq!(without_lcs.k_minus_1_marks, with_lcs.k_minus_1_marks, "{n_threads} thread(s)");
+            assert_eq!(without_lcs.k_minus_1_marks(), with_lcs.k_minus_1_marks(), "{n_threads} thread(s)");
             let low_memory = Dbg::new_low_memory(&sbwt, None, n_threads);
-            assert_eq!(low_memory.k_minus_1_marks, with_lcs.k_minus_1_marks, "{n_threads} thread(s), 3-bit labels");
+            assert_eq!(low_memory.k_minus_1_marks(), with_lcs.k_minus_1_marks(), "{n_threads} thread(s), 3-bit labels");
         }
     }
 
@@ -687,8 +720,8 @@ mod tests {
         assert_eq!(dbg_without_lcs.dummy_marks, true_dummy_marks);
 
         let true_k_minus_1_marks = bitvec![1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,1];
-        assert_eq!(dbg.k_minus_1_marks, true_k_minus_1_marks);
-        assert_eq!(dbg_without_lcs.k_minus_1_marks, true_k_minus_1_marks);
+        assert_eq!(*dbg.k_minus_1_marks(), true_k_minus_1_marks);
+        assert_eq!(*dbg_without_lcs.k_minus_1_marks(), true_k_minus_1_marks);
 
         // Get node 
 
