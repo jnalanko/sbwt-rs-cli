@@ -310,6 +310,9 @@ impl SubsetSeq for SubsetCorrectionSets {
         // Keep your existing Self construction here.
         // ...
 
+        // Free the input rows before building the final structures, to lower the peak memory.
+        drop(vecs);
+
         log::info!(
             "Constructed auxilary data structures needed for construction of the needed structures",
         );
