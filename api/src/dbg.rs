@@ -1,6 +1,6 @@
 //! de Bruijn graph operations using [SbwtIndex].
 
-use crate::{atomic_bitmap::AtomicBitmap, kmer_lookup_index::Sufgroups, sbwt::SbwtIndex};
+use crate::{atomic_bitmap::AtomicBitmap, kmer_lookup_index::{suffix_group, Sufgroups}, sbwt::SbwtIndex};
 use crate::subsetseq::SubsetSeq;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Release};
@@ -481,6 +481,12 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         &self.dummy_marks
     }
 
+    /// The forward operations of the graph, as a [ForwardDbg] that borrows the SBWT and the
+    /// (k-1)-suffix group marks of this graph.
+    pub fn as_forward_dbg(&self) -> ForwardDbg<'_, SS> {
+        ForwardDbg::from_k_minus_1_marks(self.sbwt, &self.k_minus_1_marks)
+    }
+
     /// The SBWT of the graph.
     pub fn sbwt(&self) -> &'a SbwtIndex<SS> {
         self.sbwt
@@ -540,7 +546,8 @@ fn follow_group_outedge<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize,
 /// The forward operations of the de Bruijn graph of an [SbwtIndex]: looking up the node of a
 /// k-mer and following outgoing edges. Unlike [Dbg], it needs no dummy node marks and no
 /// [select support](SbwtIndex::build_select), only the (k-1)-suffix group marks
-/// ([Sufgroups]), which it borrows. Node ids are the same as in [Dbg].
+/// ([Sufgroups], or [Dbg::k_minus_1_marks] through [Dbg::as_forward_dbg]), which it borrows. Node ids
+/// are the same as in [Dbg].
 ///
 /// Without dummy marks it can not tell dummy nodes from k-mers, so it has no backward operations,
 /// in-degrees, node iteration or unitigs, and does not check its arguments: the nodes given to it
@@ -570,7 +577,7 @@ fn follow_group_outedge<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize,
 /// ```
 pub struct ForwardDbg<'a, SS: SubsetSeq> {
     sbwt: &'a SbwtIndex<SS>,
-    sufgroups: &'a Sufgroups,
+    k_minus_1_marks: &'a bitvec::vec::BitVec,
 }
 
 // Not derived: a derive would require SS: Clone/Copy, but only references are copied
@@ -583,8 +590,15 @@ impl<'a, SS: SubsetSeq> ForwardDbg<'a, SS> {
 
     /// The forward de Bruijn graph of `sbwt`, whose (k-1)-suffix group marks are `sufgroups`.
     pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
-        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix group marks are not those of the SBWT");
-        Self{sbwt, sufgroups}
+        Self::from_k_minus_1_marks(sbwt, sufgroups.marks())
+    }
+
+    /// Like [ForwardDbg::new], with the (k-1)-suffix group marks given as a bit vector: one bit
+    /// per node, set for the first node of each group (as in [Dbg::k_minus_1_marks]).
+    pub fn from_k_minus_1_marks(sbwt: &'a SbwtIndex<SS>, k_minus_1_marks: &'a bitvec::vec::BitVec) -> Self {
+        assert_eq!(k_minus_1_marks.len(), sbwt.n_sets(), "the suffix group marks are not those of the SBWT");
+        assert!(k_minus_1_marks.first().is_some_and(|b| *b), "node 0 must start a suffix group");
+        Self{sbwt, k_minus_1_marks}
     }
 
     /// The SBWT of the graph.
@@ -592,15 +606,16 @@ impl<'a, SS: SubsetSeq> ForwardDbg<'a, SS> {
         self.sbwt
     }
 
-    /// The (k-1)-suffix group marks of the SBWT.
-    pub fn sufgroups(&self) -> &'a Sufgroups {
-        self.sufgroups
+    /// The (k-1)-suffix group marks of the SBWT: one bit per node, set for the first node of
+    /// each group.
+    pub fn k_minus_1_marks(&self) -> &'a bitvec::vec::BitVec {
+        self.k_minus_1_marks
     }
 
     // The first node of the (k-1)-suffix group of `colex`, where the out-edges of the group are
     #[inline]
     fn group_start(&self, colex: usize) -> usize {
-        self.sufgroups.group(colex).start
+        suffix_group(self.k_minus_1_marks, colex).start
     }
 
     /// The node of `kmer`, if it is in the graph. `kmer` must have length k.
@@ -634,6 +649,26 @@ impl<'a, SS: SubsetSeq> ForwardDbg<'a, SS> {
     /// Returns None if the edge does not exist.
     pub fn follow_outedge(&self, node: Node, edge_label: u8) -> Option<Node> {
         follow_group_outedge(self.sbwt, self.group_start(node.id), edge_label)
+    }
+
+    /// Walks forward from the node `colex` until a node where `stop` is true, and returns that
+    /// node and the number of edges walked (0 if `stop` is true at `colex`). At each node, follows
+    /// the outgoing edge with the smallest label, so the walk is meant for paths where every node
+    /// with more than one outgoing edge, or none, is a stop: such as a walk to the next sampled
+    /// k-mer, when the branching k-mers and the sinks are sampled.
+    ///
+    /// Panics if the walk reaches a node with no outgoing edges where `stop` is false.
+    pub fn walk_until(&self, mut colex: usize, mut stop: impl FnMut(usize) -> bool) -> (usize, usize) {
+        let mut n_steps = 0;
+        while !stop(colex) {
+            let group_start = self.group_start(colex);
+            let char_idx = (0..self.sbwt.alphabet().len())
+                .find(|&c| self.sbwt.sbwt.set_contains(group_start, c as u8))
+                .unwrap_or_else(|| panic!("walk_until reached node {} with no outgoing edges, where the walk does not stop", colex));
+            colex = self.sbwt.lf_step(group_start, char_idx);
+            n_steps += 1;
+        }
+        (colex, n_steps)
     }
 }
 
@@ -760,6 +795,19 @@ mod tests {
                     assert_eq!(fwd.has_outlabel(v, c), dbg.has_outlabel(v, c), "k = {k}, node {}", v.id);
                     assert_eq!(fwd.follow_outedge(v, c), dbg.follow_outedge(v, c), "k = {k}, node {}", v.id);
                 }
+
+                // A walk to the next stop, with stops at every 7th node and at the nodes that do
+                // not have exactly one outgoing edge, against the same walk with Dbg
+                let stop = |u: usize| u % 7 == 0 || dbg.outdegree(Node{id: u}) != 1;
+                let (mut u, mut n_steps) = (v.id, 0);
+                while !stop(u) {
+                    out2.clear();
+                    dbg.push_out_neighbors(Node{id: u}, &mut out2);
+                    u = out2[0].0.id;
+                    n_steps += 1;
+                }
+                assert_eq!(fwd.walk_until(v.id, stop), (u, n_steps), "k = {k}, node {}", v.id);
+                assert_eq!(dbg.as_forward_dbg().walk_until(v.id, stop), (u, n_steps), "k = {k}, node {}", v.id);
             }
             assert_eq!(fwd.get_node(&vec![b'A'; k]), dbg.get_node(&vec![b'A'; k]));
         }
