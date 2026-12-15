@@ -73,6 +73,46 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     }
 }
 
+/// The suffix group of node `x` in the suffix group marks `marks` (see [Sufgroups::group]).
+#[inline]
+pub(crate) fn suffix_group(marks: &bitvec::vec::BitVec, x: usize) -> Range<usize> {
+    const W: usize = usize::BITS as usize;
+    let words = marks.as_raw_slice();
+    let n = marks.len();
+    let (w, b) = (x / W, x % W);
+    // Bits 0..=b of word w
+    let at_or_before = words[w] & (usize::MAX >> (W - 1 - b));
+    let start = if at_or_before != 0 {
+        w * W + W - 1 - at_or_before.leading_zeros() as usize
+    } else {
+        let mut w = w;
+        loop {
+            w -= 1; // Node 0 is marked, so this stops
+            if words[w] != 0 {
+                break w * W + W - 1 - words[w].leading_zeros() as usize;
+            }
+        }
+    };
+    // Bits b+1.. of word w, then the next words (the end is at most n: the bits of the last
+    // word past n are not looked at)
+    let after = if b == W - 1 { 0 } else { words[w] & (usize::MAX << (b + 1)) };
+    let end = if after != 0 {
+        w * W + after.trailing_zeros() as usize
+    } else {
+        let mut w = w + 1;
+        loop {
+            if w * W >= n {
+                break n;
+            }
+            if words[w] != 0 {
+                break w * W + words[w].trailing_zeros() as usize;
+            }
+            w += 1;
+        }
+    };
+    start..std::cmp::min(end, n)
+}
+
 /// The (k-1)-suffix group marks of an SBWT: one bit per node, set for the first node of each group
 /// of nodes whose k-mers have the same last k-1 characters (the suffix group marks of
 /// [Dbg::k_minus_1_marks](crate::dbg::Dbg::k_minus_1_marks)). Built with the construction by
@@ -186,41 +226,7 @@ impl Sufgroups {
     /// `x` (or the end). Requires that node 0 is marked, as it always is.
     #[inline]
     pub fn group(&self, x: usize) -> Range<usize> {
-        const W: usize = usize::BITS as usize;
-        let words = self.marks.as_raw_slice();
-        let n = self.marks.len();
-        let (w, b) = (x / W, x % W);
-        // Bits 0..=b of word w
-        let at_or_before = words[w] & (usize::MAX >> (W - 1 - b));
-        let start = if at_or_before != 0 {
-            w * W + W - 1 - at_or_before.leading_zeros() as usize
-        } else {
-            let mut w = w;
-            loop {
-                w -= 1; // Node 0 is marked, so this stops
-                if words[w] != 0 {
-                    break w * W + W - 1 - words[w].leading_zeros() as usize;
-                }
-            }
-        };
-        // Bits b+1.. of word w, then the next words (the end is at most n: the bits of the last
-        // word past n are not looked at)
-        let after = if b == W - 1 { 0 } else { words[w] & (usize::MAX << (b + 1)) };
-        let end = if after != 0 {
-            w * W + after.trailing_zeros() as usize
-        } else {
-            let mut w = w + 1;
-            loop {
-                if w * W >= n {
-                    break n;
-                }
-                if words[w] != 0 {
-                    break w * W + words[w].trailing_zeros() as usize;
-                }
-                w += 1;
-            }
-        };
-        start..std::cmp::min(end, n)
+        suffix_group(&self.marks, x)
     }
 
     /// Hints the CPU to load the suffix group marks around node `x`. Does not affect any results.
