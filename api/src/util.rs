@@ -22,6 +22,26 @@ pub(crate) fn write_bytes<W: std::io::Write>(out: &mut W, bytes: &[u8]) -> std::
 
 // Searcher the range [0..n)
 // Return the index of the answer, or n if does not exist
+/// Hints the CPU to load the cache line at `ptr` into the first-level cache. On x86_64 and
+/// aarch64 this is a prefetch instruction; on other targets it does nothing. Safe for any pointer
+/// value: a prefetch never dereferences the pointer and cannot fault.
+#[inline(always)]
+pub(crate) fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is only a hint and cannot fault, even on an invalid address.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr as *const i8)
+    };
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM is only a hint and cannot fault, even on an invalid address; it reads no
+    // memory that the program can observe and changes no registers or flags.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 pub(crate) fn binary_search_leftmost_that_fulfills_pred<T, Access: Fn(usize) -> T, Pred: Fn(T) -> bool>(access: Access, pred: Pred, n: usize) -> usize {
     let mut ans = n;
     let mut step = n.next_power_of_two();
@@ -189,6 +209,14 @@ pub(crate) fn log_memory(log_prefix: &str, when: &str, parts: &[(&str, usize)]) 
     let resident = resident_gib().map_or("unknown".to_string(), |g| format!("{g:.1} GiB"));
     let parts: Vec<String> = parts.iter().map(|(name, bytes)| format!("{name} {:.1} GiB", gib(*bytes))).collect();
     log::info!("{} Memory {}: resident {}; {}", log_prefix, when, resident, parts.join(", "));
+}
+
+/// A bit vector with u64 words as one with usize words, the words of a [crate::dbg::Dbg].
+pub(crate) fn to_usize_words(bits: BitVec) -> bitvec::vec::BitVec {
+    let n = bits.len();
+    let mut result = bitvec::vec::BitVec::from_vec(bits.into_vec().into_iter().map(|w| w as usize).collect());
+    result.truncate(n);
+    result
 }
 
 // This function runs in parallel, so a rayon thread pool must be initialized.
@@ -493,6 +521,19 @@ where
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn seq_stream_with_orientations() {
+        use crate::{SeqStream, Orientation};
+        let seqs: Vec<Vec<u8>> = vec![b"AACG".to_vec(), b"GGTA".to_vec(), b"CATT".to_vec()];
+        let orientations = vec![Orientation::Forward, Orientation::Reverse, Orientation::Forward];
+        let mut stream = SeqStreamWithOrientations::new(crate::VecSeqStream::new(&seqs), orientations);
+        let mut out = vec![];
+        while let Some(seq) = stream.stream_next() {
+            out.push(seq.to_vec());
+        }
+        assert_eq!(out, vec![b"AACG".to_vec(), b"TACC".to_vec(), b"CATT".to_vec()]);
+    }
+
     use rand::{seq::SliceRandom, Rng, SeedableRng};
 
     use super::{for_each_one_bit, *};
@@ -705,6 +746,44 @@ impl<SS: crate::SeqStream + Send> crate::SeqStream for SeqStreamWithPossiblyRevC
         } else {
             jseqio::reverse_complement_in_place(&mut self.rc_buf);
             Some(&self.rc_buf)
+        }
+    }
+}
+
+/// Wraps a [crate::SeqStream] so that every sequence whose orientation is
+/// [crate::Orientation::Reverse] is replaced by its reverse complement: the i-th sequence gets the
+/// i-th orientation, e.g. from [crate::optimize_unitig_orientation] on the same sequences. Panics
+/// if the numbers of sequences and orientations differ.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SeqStreamWithOrientations<SS: crate::SeqStream + Send>{
+    inner: SS,
+    orientations: Vec<crate::Orientation>,
+    next: usize, // The index of the next sequence
+    rc_buf: Vec<u8>,
+}
+
+impl<SS: crate::SeqStream + Send> SeqStreamWithOrientations<SS> {
+    pub fn new(inner: SS, orientations: Vec<crate::Orientation>) -> Self {
+        Self { inner, orientations, next: 0, rc_buf: Vec::<u8>::new() }
+    }
+}
+
+impl<SS: crate::SeqStream + Send> crate::SeqStream for SeqStreamWithOrientations<SS>{
+    fn stream_next(&mut self) -> Option<&[u8]> {
+        let Some(seq) = self.inner.stream_next() else {
+            assert_eq!(self.next, self.orientations.len(), "fewer sequences than orientations");
+            return None;
+        };
+        assert!(self.next < self.orientations.len(), "more sequences than orientations");
+        let orientation = self.orientations[self.next];
+        self.next += 1;
+        if orientation == crate::Orientation::Reverse {
+            self.rc_buf.clear();
+            self.rc_buf.extend(seq);
+            jseqio::reverse_complement_in_place(&mut self.rc_buf);
+            Some(&self.rc_buf)
+        } else {
+            Some(seq)
         }
     }
 }

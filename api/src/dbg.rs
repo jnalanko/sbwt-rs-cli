@@ -1,6 +1,6 @@
 //! de Bruijn graph operations using [SbwtIndex].
 
-use crate::{atomic_bitmap::AtomicBitmap, sbwt::SbwtIndex};
+use crate::{atomic_bitmap::AtomicBitmap, kmer_lookup_index::{suffix_group, Sufgroups}, sbwt::SbwtIndex};
 use crate::subsetseq::SubsetSeq;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -59,7 +59,7 @@ use bitvec::bitvec;
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Dbg<'a, SS: SubsetSeq + Send + Sync> {
     sbwt: &'a SbwtIndex<SS>,
-    k_minus_1_marks: bitvec::vec::BitVec,
+    k_minus_1_marks: Sufgroups, // Owned here; lent out with Dbg::sufgroups
     dummy_marks: bitvec::vec::BitVec,
 }
 
@@ -174,7 +174,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         assert_eq!(k_minus_1_marks.len(), sbwt.n_sets());
         log::info!("Marking dummy nodes");
         let dummy_marks = Self::mark_dummies(sbwt);
-        Self{sbwt, k_minus_1_marks, dummy_marks}
+        Self{sbwt, k_minus_1_marks: Sufgroups::new(k_minus_1_marks), dummy_marks}
     }
 
     /// Push the k-mer string of the node to the given buffer.
@@ -201,7 +201,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// Returns the number of outgoing edges from the given node.
     pub fn outdegree(&self, node: Node) -> usize {
         assert!(!self.dummy_marks[node.id]);
-        self.sbwt.sbwt.subset_size(self.get_suffix_group_start(node.id))
+        group_outdegree(self.sbwt, self.get_suffix_group_start(node.id))
     }
 
     /// Returns the number of incoming edges to the given node.
@@ -210,7 +210,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         match self.follow_inedge(node, 0) {
             Some(v) => {
                 let s = v.id; // This is the smallest non-dummy in-neighbor
-                let e = Self::next_1_bit(&self.k_minus_1_marks, s + 1);
+                let e = Self::next_1_bit(self.k_minus_1_marks.marks(), s + 1);
                 e - s
             },
             None => 0,
@@ -220,7 +220,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     // Returns the colex rank of the smallest k-mer (possibly dummy)
     // that has the same suffix of length (k-1) as the given colex position (possibly dummy)
     fn get_suffix_group_start(&self, mut colex: usize) -> usize {
-        while !self.k_minus_1_marks[colex] { // index 0 is always marked so we're good
+        while !self.k_minus_1_marks.marks()[colex] { // index 0 is always marked so we're good
             colex -= 1;
         }
         colex
@@ -230,15 +230,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// (v, c), where v is the target node and c is the edge label.
     pub fn push_out_neighbors(&self, node: Node, output: &mut Vec<(Node, u8)>){
         assert!(!self.dummy_marks[node.id]);
-
-        let rep = self.get_suffix_group_start(node.id);
-
-        for (i, &c) in self.sbwt.alphabet().iter().enumerate() {
-            if self.sbwt.sbwt.set_contains(rep, i as u8) {
-                let outnode = Node{id: self.sbwt.lf_step(rep, i)};
-                output.push((outnode, c));
-            }
-        }
+        push_group_out_neighbors(self.sbwt, self.get_suffix_group_start(node.id), output);
     }
 
     /// For each incoming edge to the given node, pushes to the output vector a pair
@@ -250,7 +242,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         let inlabel = self.get_last_character(node);
         if let Some(v) = self.sbwt.inverse_lf_step(node.id) { // Predecessor
             let vrep = self.get_suffix_group_start(v);
-            let end = Self::next_1_bit(&self.k_minus_1_marks, vrep+1);
+            let end = Self::next_1_bit(self.k_minus_1_marks.marks(), vrep+1);
             (vrep..end).filter(|&i| !self.dummy_marks[i]).for_each(|i|{
                 output.push((Node{id: i}, inlabel));
             });
@@ -266,30 +258,20 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// Returns whether the given node has an outgoing edge labeled with `edge_label`.
     pub fn has_outlabel(&self, node: Node, edge_label: u8) -> bool {
         assert!(!self.dummy_marks[node.id]);
-        let rep = self.get_suffix_group_start(node.id);
-        let c_idx = self.sbwt.char_idx(edge_label) as u8;
-        self.sbwt.sbwt.set_contains(rep, c_idx)
+        group_has_outlabel(self.sbwt, self.get_suffix_group_start(node.id), edge_label)
     }
 
     /// Pushes the labels of all outgoing edges from the given node to the output vector.
     pub fn push_outlabels(&self, node: Node, output: &mut Vec<u8>) {
         assert!(!self.dummy_marks[node.id]);
-        let rep = self.get_suffix_group_start(node.id);
-        self.sbwt.sbwt.append_set_to_buf(rep, output);
-        for c in output.iter_mut() { // Map from 0123 to ACGT
-            *c = self.sbwt.alphabet()[*c as usize];
-        }
+        push_group_outlabels(self.sbwt, self.get_suffix_group_start(node.id), output);
     }
 
     /// Follows the outgoing edge labeled with edge_label from the given node.
     /// Returns None if the edge does not exist.
     pub fn follow_outedge(&self, node: Node, edge_label: u8) -> Option<Node>{
         assert!(!self.dummy_marks[node.id]);
-        if !self.has_outlabel(node, edge_label) {
-            return None;
-        }
-        let rep = self.get_suffix_group_start(node.id);
-        Some(Node{id: self.sbwt.lf_step(rep, self.sbwt.char_idx(edge_label))})
+        follow_group_outedge(self.sbwt, self.get_suffix_group_start(node.id), edge_label)
     }
 
     /// Follows backward the incoming edge that comes from the i-th smallest k-mer
@@ -302,7 +284,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         // Inverse lf step always takes us to a suffix group start
         let vrep = v;
 
-        let end = Self::next_1_bit(&self.k_minus_1_marks, vrep+1);
+        let end = Self::next_1_bit(self.k_minus_1_marks.marks(), vrep+1);
         let mut non_dummies = 0_usize;
 
         // Return the position of the 0-bit with rank in_edge_number in the range
@@ -462,7 +444,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
         // ^ Unwrap is okay because v is a Node, so it's not the root of the SBWT tree.
 
         let mut s = self.get_suffix_group_start(predecessor);
-        let e = Self::next_1_bit(&self.k_minus_1_marks, s+1);
+        let e = Self::next_1_bit(self.k_minus_1_marks.marks(), s+1);
         if self.dummy_marks[s] { 
             s += 1 
         } // Skip over dummy (if there is a dummy predecessor, there can be only one).
@@ -529,7 +511,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
             if outdegree != 1 {
                 break;
             }
-            let group_end = Self::next_1_bit(&self.k_minus_1_marks, group_start + 1);
+            let group_end = Self::next_1_bit(self.k_minus_1_marks.marks(), group_start + 1);
             let u_indegree = group_end - group_start - self.dummy_marks[group_start] as usize;
             let u = Node{id: self.sbwt.lf_step(group_start, out_char)};
             if u != v0 && u_indegree == 1 {
@@ -549,12 +531,25 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// One bit per node, set for the first node of each (k-1)-suffix group: the groups that
     /// [filter](crate::filter) takes as `group_starts`.
     pub fn k_minus_1_marks(&self) -> &bitvec::vec::BitVec {
+        self.k_minus_1_marks.marks()
+    }
+
+    /// The same bits as [Dbg::k_minus_1_marks], as the suffix-group bit vector that
+    /// [KmerLookupIndex](crate::KmerLookupIndex) and the other searches take: borrowed from the
+    /// graph, so that a lookup index and the graph can exist at the same time without a copy.
+    pub fn sufgroups(&self) -> &Sufgroups {
         &self.k_minus_1_marks
     }
 
     /// One bit per node, set for the dummy nodes.
     pub fn dummy_marks(&self) -> &bitvec::vec::BitVec {
         &self.dummy_marks
+    }
+
+    /// The forward operations of the graph, as a [ForwardDbg] that borrows the SBWT and the
+    /// (k-1)-suffix group marks of this graph.
+    pub fn as_forward_dbg(&self) -> ForwardDbg<'_, SS> {
+        ForwardDbg::from_k_minus_1_marks(self.sbwt, self.k_minus_1_marks.marks())
     }
 
     /// The SBWT of the graph.
@@ -566,7 +561,7 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     /// [dummy marks](Dbg::dummy_marks), releasing the borrow of the SBWT. [Dbg::from_marks] puts
     /// it back together.
     pub fn into_marks(self) -> (bitvec::vec::BitVec, bitvec::vec::BitVec) {
-        (self.k_minus_1_marks, self.dummy_marks)
+        (self.k_minus_1_marks.into_marks(), self.dummy_marks)
     }
 
     /// Like [Dbg::new_with_k_minus_1_marks], with the dummy marks given too: both as
@@ -575,9 +570,171 @@ impl<'a, SS: SubsetSeq + Send + Sync> Dbg<'a, SS> {
     pub fn from_marks(sbwt: &'a SbwtIndex<SS>, k_minus_1_marks: bitvec::vec::BitVec, dummy_marks: bitvec::vec::BitVec) -> Self {
         assert_eq!(k_minus_1_marks.len(), sbwt.n_sets());
         assert_eq!(dummy_marks.len(), sbwt.n_sets());
-        Self{sbwt, k_minus_1_marks, dummy_marks}
+        Self{sbwt, k_minus_1_marks: Sufgroups::new(k_minus_1_marks), dummy_marks}
     }
 
+}
+
+// The forward operations of a node, given the first node `group_start` of its (k-1)-suffix
+// group: the out-edges of all nodes of a group are stored at its first node. Shared by [Dbg] and
+// [ForwardDbg], which find the group start differently.
+
+fn group_outdegree<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize) -> usize {
+    sbwt.sbwt.subset_size(group_start)
+}
+
+fn push_group_out_neighbors<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize, output: &mut Vec<(Node, u8)>) {
+    for (i, &c) in sbwt.alphabet().iter().enumerate() {
+        if sbwt.sbwt.set_contains(group_start, i as u8) {
+            output.push((Node{id: sbwt.lf_step(group_start, i)}, c));
+        }
+    }
+}
+
+fn group_has_outlabel<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize, edge_label: u8) -> bool {
+    sbwt.sbwt.set_contains(group_start, sbwt.char_idx(edge_label) as u8)
+}
+
+fn push_group_outlabels<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize, output: &mut Vec<u8>) {
+    let first = output.len(); // Map only the labels pushed here from 0123 to ACGT
+    sbwt.sbwt.append_set_to_buf(group_start, output);
+    for c in output[first..].iter_mut() {
+        *c = sbwt.alphabet()[*c as usize];
+    }
+}
+
+fn follow_group_outedge<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, group_start: usize, edge_label: u8) -> Option<Node> {
+    let char_idx = sbwt.char_idx(edge_label);
+    sbwt.sbwt.set_contains(group_start, char_idx as u8).then(|| Node{id: sbwt.lf_step(group_start, char_idx)})
+}
+
+/// The forward operations of the de Bruijn graph of an [SbwtIndex]: looking up the node of a
+/// k-mer and following outgoing edges. Unlike [Dbg], it needs no dummy node marks and no
+/// [select support](SbwtIndex::build_select), only the (k-1)-suffix group marks
+/// ([Sufgroups], or [Dbg::k_minus_1_marks] through [Dbg::as_forward_dbg]), which it borrows. Node ids
+/// are the same as in [Dbg].
+///
+/// Without dummy marks it can not tell dummy nodes from k-mers, so it has no backward operations,
+/// in-degrees, node iteration or unitigs, and does not check its arguments: the nodes given to it
+/// must be k-mers of the index, such as those from [ForwardDbg::get_node] and from following edges
+/// out of them (an out-neighbor of a k-mer is always a k-mer). On a dummy node, the results are
+/// unspecified.
+///
+/// # Example
+///
+/// ```
+/// use sbwt::*;
+/// use sbwt::dbg::ForwardDbg;
+///
+/// let seqs: Vec<&[u8]> = vec![b"AACTGACTGATCGTCTTGACTCGTTTATCTACGGT"];
+/// let (sbwt, _, sufgroups) = BitPackedKmerSortingMem::new_from_slices(&seqs, 6).run_with_sufgroups();
+/// let dbg = ForwardDbg::new(&sbwt, &sufgroups);
+///
+/// // Follow the outgoing edge labeled with 'C': AACTGA -> ACTGAC
+/// let node = dbg.get_node(b"AACTGA").unwrap();
+/// let next = dbg.follow_outedge(node, b'C').unwrap();
+/// assert_eq!(dbg.get_node(b"ACTGAC"), Some(next));
+/// assert_eq!(dbg.follow_outedge(node, b'G'), None);
+///
+/// let mut neighbors = Vec::<(dbg::Node, u8)>::new();
+/// dbg.push_out_neighbors(next, &mut neighbors);
+/// assert_eq!(neighbors.len(), dbg.outdegree(next));
+/// ```
+pub struct ForwardDbg<'a, SS: SubsetSeq> {
+    sbwt: &'a SbwtIndex<SS>,
+    k_minus_1_marks: &'a bitvec::vec::BitVec,
+}
+
+// Not derived: a derive would require SS: Clone/Copy, but only references are copied
+impl<SS: SubsetSeq> Clone for ForwardDbg<'_, SS> {
+    fn clone(&self) -> Self { *self }
+}
+impl<SS: SubsetSeq> Copy for ForwardDbg<'_, SS> {}
+
+impl<'a, SS: SubsetSeq> ForwardDbg<'a, SS> {
+
+    /// The forward de Bruijn graph of `sbwt`, whose (k-1)-suffix group marks are `sufgroups`.
+    pub fn new(sbwt: &'a SbwtIndex<SS>, sufgroups: &'a Sufgroups) -> Self {
+        Self::from_k_minus_1_marks(sbwt, sufgroups.marks())
+    }
+
+    /// Like [ForwardDbg::new], with the (k-1)-suffix group marks given as a bit vector: one bit
+    /// per node, set for the first node of each group (as in [Dbg::k_minus_1_marks]).
+    pub fn from_k_minus_1_marks(sbwt: &'a SbwtIndex<SS>, k_minus_1_marks: &'a bitvec::vec::BitVec) -> Self {
+        assert_eq!(k_minus_1_marks.len(), sbwt.n_sets(), "the suffix group marks are not those of the SBWT");
+        assert!(k_minus_1_marks.first().is_some_and(|b| *b), "node 0 must start a suffix group");
+        Self{sbwt, k_minus_1_marks}
+    }
+
+    /// The SBWT of the graph.
+    pub fn sbwt(&self) -> &'a SbwtIndex<SS> {
+        self.sbwt
+    }
+
+    /// The (k-1)-suffix group marks of the SBWT: one bit per node, set for the first node of
+    /// each group.
+    pub fn k_minus_1_marks(&self) -> &'a bitvec::vec::BitVec {
+        self.k_minus_1_marks
+    }
+
+    // The first node of the (k-1)-suffix group of `colex`, where the out-edges of the group are
+    #[inline]
+    fn group_start(&self, colex: usize) -> usize {
+        suffix_group(self.k_minus_1_marks, colex).start
+    }
+
+    /// The node of `kmer`, if it is in the graph. `kmer` must have length k.
+    pub fn get_node(&self, kmer: &[u8]) -> Option<Node> {
+        assert!(kmer.len() == self.sbwt.k());
+        self.sbwt.search(kmer).map(|range| Node{id: range.start})
+    }
+
+    /// Returns the number of outgoing edges from the given node.
+    pub fn outdegree(&self, node: Node) -> usize {
+        group_outdegree(self.sbwt, self.group_start(node.id))
+    }
+
+    /// For each outgoing edge from the given node, pushes to the output vector a pair
+    /// (v, c), where v is the target node and c is the edge label.
+    pub fn push_out_neighbors(&self, node: Node, output: &mut Vec<(Node, u8)>) {
+        push_group_out_neighbors(self.sbwt, self.group_start(node.id), output);
+    }
+
+    /// Returns whether the given node has an outgoing edge labeled with `edge_label`.
+    pub fn has_outlabel(&self, node: Node, edge_label: u8) -> bool {
+        group_has_outlabel(self.sbwt, self.group_start(node.id), edge_label)
+    }
+
+    /// Pushes the labels of all outgoing edges from the given node to the output vector.
+    pub fn push_outlabels(&self, node: Node, output: &mut Vec<u8>) {
+        push_group_outlabels(self.sbwt, self.group_start(node.id), output);
+    }
+
+    /// Follows the outgoing edge labeled with `edge_label` from the given node.
+    /// Returns None if the edge does not exist.
+    pub fn follow_outedge(&self, node: Node, edge_label: u8) -> Option<Node> {
+        follow_group_outedge(self.sbwt, self.group_start(node.id), edge_label)
+    }
+
+    /// Walks forward from the node `colex` until a node where `stop` is true, and returns that
+    /// node and the number of edges walked (0 if `stop` is true at `colex`). At each node, follows
+    /// the outgoing edge with the smallest label, so the walk is meant for paths where every node
+    /// with more than one outgoing edge, or none, is a stop: such as a walk to the next sampled
+    /// k-mer, when the branching k-mers and the sinks are sampled.
+    ///
+    /// Panics if the walk reaches a node with no outgoing edges where `stop` is false.
+    pub fn walk_until(&self, mut colex: usize, mut stop: impl FnMut(usize) -> bool) -> (usize, usize) {
+        let mut n_steps = 0;
+        while !stop(colex) {
+            let group_start = self.group_start(colex);
+            let char_idx = (0..self.sbwt.alphabet().len())
+                .find(|&c| self.sbwt.sbwt.set_contains(group_start, c as u8))
+                .unwrap_or_else(|| panic!("walk_until reached node {} with no outgoing edges, where the walk does not stop", colex));
+            colex = self.sbwt.lf_step(group_start, char_idx);
+            n_steps += 1;
+        }
+        (colex, n_steps)
+    }
 }
 
 
@@ -653,6 +810,32 @@ mod tests {
         }
     }
 
+    // A KmerLookupIndex borrows the suffix-group bit vector of the graph (the same bits, not a
+    // copy) while the graph is in use, and finds what SbwtIndex::search finds.
+    #[test]
+    fn lookup_index_borrows_the_sufgroups() {
+        let k = 15;
+        let seqs: Vec<Vec<u8>> = (0..4_u64).map(|i| util::gen_random_dna_string(300, 40 + i)).collect();
+        let (mut sbwt, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run();
+        sbwt.build_select();
+        let dbg = Dbg::new(&sbwt, None, 2);
+        let lookup = crate::KmerLookupIndex::new(dbg.sbwt(), dbg.sufgroups(), false);
+        assert!(std::ptr::eq(lookup.sufgroups.marks(), dbg.k_minus_1_marks()));
+        let mut queries: Vec<Vec<u8>> = seqs.iter().map(|s| s[10..200].to_vec()).collect();
+        queries.push(util::gen_random_dna_string(100, 9));
+        let slices: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
+        let result = lookup.streaming_search(&slices);
+        for (query, ranks) in slices.iter().zip(result.iter()) {
+            let expected: Vec<Option<usize>> = query.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect();
+            assert_eq!(*ranks, expected);
+        }
+        // The graph is still usable next to the lookup index
+        let mut fasta = Vec::new();
+        dbg.parallel_export_unitigs(&mut fasta, 2);
+        assert!(!fasta.is_empty());
+        assert_eq!(dbg.sufgroups().len(), sbwt.n_sets());
+    }
+
     #[test]
     fn k_minus_1_marks_with_and_without_lcs() {
         // Over 200 000 nodes: several parallel chunks of the column inversion
@@ -665,9 +848,59 @@ mod tests {
         let with_lcs = Dbg::new(&sbwt, lcs.as_ref(), 2);
         for n_threads in [1, 3] {
             let without_lcs = Dbg::new(&sbwt, None, n_threads);
-            assert_eq!(without_lcs.k_minus_1_marks, with_lcs.k_minus_1_marks, "{n_threads} thread(s)");
+            assert_eq!(without_lcs.k_minus_1_marks(), with_lcs.k_minus_1_marks(), "{n_threads} thread(s)");
             let low_memory = Dbg::new_low_memory(&sbwt, None, n_threads);
-            assert_eq!(low_memory.k_minus_1_marks, with_lcs.k_minus_1_marks, "{n_threads} thread(s), 3-bit labels");
+            assert_eq!(low_memory.k_minus_1_marks(), with_lcs.k_minus_1_marks(), "{n_threads} thread(s), 3-bit labels");
+        }
+    }
+
+    // ForwardDbg gives the same forward operations as Dbg on every k-mer, for short and long k and
+    // with many suffix groups of more than one node, and needs no select support.
+    #[test]
+    fn forward_dbg_matches_dbg() {
+        for (k, n_seqs) in [(3, 30), (6, 60), (31, 400)] {
+            let owned: Vec<Vec<u8>> = (0..n_seqs).map(|i| util::gen_random_dna_string(k + 40, 1000 * k as u64 + i)).collect();
+            let seqs: Vec<&[u8]> = owned.iter().map(|s| s.as_slice()).collect();
+            let (sbwt, _, sufgroups) = BitPackedKmerSortingMem::new_from_slices(&seqs, k).run_with_sufgroups();
+            assert!(!sbwt.sbwt().has_select_support());
+            let mut sbwt_with_select = sbwt.clone();
+            sbwt_with_select.build_select();
+            let dbg = Dbg::new(&sbwt_with_select, None, 2);
+            assert_eq!(sufgroups.marks(), dbg.k_minus_1_marks(), "k = {k}");
+            let fwd = ForwardDbg::new(&sbwt, &sufgroups);
+
+            let (mut out1, mut out2) = (Vec::new(), Vec::new());
+            let (mut labels1, mut labels2) = (vec![b'x'], vec![b'x']); // Labels already in the buffer are kept
+            for v in dbg.node_iterator() {
+                assert_eq!(fwd.get_node(&dbg.get_kmer(v)), Some(v), "k = {k}");
+                assert_eq!(fwd.outdegree(v), dbg.outdegree(v), "k = {k}, node {}", v.id);
+                out1.clear(); out2.clear();
+                fwd.push_out_neighbors(v, &mut out1);
+                dbg.push_out_neighbors(v, &mut out2);
+                assert_eq!(out1, out2, "k = {k}, node {}", v.id);
+                labels1.truncate(1); labels2.truncate(1);
+                fwd.push_outlabels(v, &mut labels1);
+                dbg.push_outlabels(v, &mut labels2);
+                assert_eq!(labels1, labels2, "k = {k}, node {}", v.id);
+                for &c in b"ACGT" {
+                    assert_eq!(fwd.has_outlabel(v, c), dbg.has_outlabel(v, c), "k = {k}, node {}", v.id);
+                    assert_eq!(fwd.follow_outedge(v, c), dbg.follow_outedge(v, c), "k = {k}, node {}", v.id);
+                }
+
+                // A walk to the next stop, with stops at every 7th node and at the nodes that do
+                // not have exactly one outgoing edge, against the same walk with Dbg
+                let stop = |u: usize| u % 7 == 0 || dbg.outdegree(Node{id: u}) != 1;
+                let (mut u, mut n_steps) = (v.id, 0);
+                while !stop(u) {
+                    out2.clear();
+                    dbg.push_out_neighbors(Node{id: u}, &mut out2);
+                    u = out2[0].0.id;
+                    n_steps += 1;
+                }
+                assert_eq!(fwd.walk_until(v.id, stop), (u, n_steps), "k = {k}, node {}", v.id);
+                assert_eq!(dbg.as_forward_dbg().walk_until(v.id, stop), (u, n_steps), "k = {k}, node {}", v.id);
+            }
+            assert_eq!(fwd.get_node(&vec![b'A'; k]), dbg.get_node(&vec![b'A'; k]));
         }
     }
 
@@ -745,8 +978,8 @@ mod tests {
         assert_eq!(dbg_without_lcs.dummy_marks, true_dummy_marks);
 
         let true_k_minus_1_marks = bitvec![1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,1];
-        assert_eq!(dbg.k_minus_1_marks, true_k_minus_1_marks);
-        assert_eq!(dbg_without_lcs.k_minus_1_marks, true_k_minus_1_marks);
+        assert_eq!(*dbg.k_minus_1_marks(), true_k_minus_1_marks);
+        assert_eq!(*dbg_without_lcs.k_minus_1_marks(), true_k_minus_1_marks);
 
         // Get node 
 

@@ -114,7 +114,7 @@ fn lookup_each_valid_kmer_nonstreaming_and_callback (
 
 fn lookup_each_valid_kmer_and_callback (
     seq1_path: &std::path::Path,
-    index2: &StreamingIndex<SbwtIndexVariant, LcsArray>,
+    index2: &MatchingStatisticsIndex<SbwtIndexVariant, LcsArray>,
     callback: &mut impl FnMut((Option<usize>, &[u8])), // Calls back on the colex rank of the k-mer and the k-mer string (None if not found)
 ) {
 

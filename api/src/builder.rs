@@ -4,28 +4,30 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::tempfile::TempFileManager;
-use crate::{subsetseq::SubsetMatrix, SeqStream};
+use crate::{subsetseq::SubsetMatrix, SeqStream, SubsetSeq};
 use crate::sbwt::{PrefixLookupTable, SbwtIndex};
 use crate::streaming_index::LcsArray;
 use crate::util::SeqStreamWithPossiblyRevComp;
 /// A construction algorithm based on sorting of bit-packed k-mers using temporary disk space.
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub struct BitPackedKmerSortingDisk<SS: SeqStream + Send> {
+pub struct BitPackedKmerSortingDisk<IN: SeqStream + Send, SS: SubsetSeq = SubsetMatrix> {
     mem_gb: usize,
     dedup_batches: bool,
     temp_dir: std::path::PathBuf,
-    input: SS,
+    input: IN,
 
     k: usize,
     n_threads: usize,
     build_lcs: bool,
     add_rev_comp: bool,
+    one_orientation: bool,
     build_select_support: bool,
     precalc_length: usize,
     add_all_dummy_paths: bool,
+    _phantom: std::marker::PhantomData<SS>,
 }
 
-impl<SS: SeqStream + Send> BitPackedKmerSortingDisk<SS> {
+impl<IN: SeqStream + Send> BitPackedKmerSortingDisk<IN, SubsetMatrix> {
 
     /// Initializes the algorithm for a [crate::SeqStream] with a given k and default settings.
     /// - Use the current directory as the temporary directory.
@@ -33,12 +35,21 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingDisk<SS> {
     /// - 4 threads
     /// - no LCS array
     /// - no reverse complements added
+    /// - not a one-orientation index
     /// - no select support
     /// - precalc length min(8,k)
     /// - add_all_dummy_paths = false
     /// - dedup_batches = false
-    pub fn new(input: SS, k: usize) -> Self {
-        Self{input, dedup_batches: false, mem_gb: 8, k, n_threads: 4, build_lcs: false, add_rev_comp: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false, temp_dir: std::path::PathBuf::from_str(".").unwrap()}
+    pub fn new(input: IN, k: usize) -> Self {
+        Self{input, dedup_batches: false, mem_gb: 8, k, n_threads: 4, build_lcs: false, add_rev_comp: false, one_orientation: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false, temp_dir: std::path::PathBuf::from_str(".").unwrap(), _phantom: std::marker::PhantomData}
+    }
+}
+
+impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingDisk<IN, SS> {
+
+    /// Builds the index with the subset sequence type `T` instead (the default is [SubsetMatrix]).
+    pub fn subset_seq<T: SubsetSeq + Send>(self) -> BitPackedKmerSortingDisk<IN, T> {
+        BitPackedKmerSortingDisk{mem_gb: self.mem_gb, dedup_batches: self.dedup_batches, temp_dir: self.temp_dir, input: self.input, k: self.k, n_threads: self.n_threads, build_lcs: self.build_lcs, add_rev_comp: self.add_rev_comp, one_orientation: self.one_orientation, build_select_support: self.build_select_support, precalc_length: self.precalc_length, add_all_dummy_paths: self.add_all_dummy_paths, _phantom: std::marker::PhantomData}
     }
 
     /// Set the amount of memory to use in gigabytes. This is not strictly enforced, but the algorithm will try to stay within this limit.
@@ -79,9 +90,36 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingDisk<SS> {
     }
 
     /// Whether to add the reverse complement of the input sequences.
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
+    }
+
+    /// Whether to build a one-orientation index: no reverse complements are added, and after
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
+    ///
+    /// The input must have every k-mer in one orientation only (for example unitigs from a
+    /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
+    /// oriented with [optimize_unitig_orientation](crate::optimize_unitig_orientation), so that
+    /// neighbouring k-mers link up.
+    ///
+    /// The run panics if the input has both orientations of some k-mer, or if
+    /// [add_rev_comp](Self::add_rev_comp) is also enabled.
+    pub fn one_orientation(mut self, enable: bool) -> Self {
+        self.one_orientation = enable;
+        self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -106,24 +144,40 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingDisk<SS> {
     /// the LCS array if [build_lcs](BitPackedKmerSortingDisk::build_lcs) was set, otherwise `None`.
     ///
     /// Panics if k > 256.
-    pub fn run(self) -> (SbwtIndex<SubsetMatrix>, Option<LcsArray>) {
+    pub fn run(self) -> (SbwtIndex<SS>, Option<LcsArray>) {
+        let (sbwt, lcs, _) = self.run_inner(false);
+        (sbwt, lcs)
+    }
+
+    /// Like [run](BitPackedKmerSortingDisk::run), and also returns the (k-1)-suffix group marks of the SBWT
+    /// ([Sufgroups](crate::Sufgroups)). The marks come from the same pass over the sorted k-mers
+    /// as the LCS array, without building it.
+    ///
+    /// Panics if k > 256.
+    pub fn run_with_sufgroups(self) -> (SbwtIndex<SS>, Option<LcsArray>, crate::Sufgroups) {
+        let (sbwt, lcs, sufgroups) = self.run_inner(true);
+        (sbwt, lcs, crate::Sufgroups::new(sufgroups.unwrap())) // Built because build_sufgroups is true
+    }
+
+    fn run_inner(self, build_sufgroups: bool) -> (SbwtIndex<SS>, Option<LcsArray>, Option<bitvec::vec::BitVec>) {
+        assert!(!(self.one_orientation && self.add_rev_comp), "one_orientation cannot be combined with add_rev_comp");
         let mut temp_file_manager = crate::tempfile::TempFileManager::new(&self.temp_dir);
         let input = SeqStreamWithPossiblyRevComp::new(self.input, self.add_rev_comp);
-        let (mut sbwt, lcs) = match self.k {
+        let (mut sbwt, lcs, sufgroups) = match self.k {
             0..=32 => {
-                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<1,_,SubsetMatrix>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths, &mut temp_file_manager)
+                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<1,_,SS>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths, &mut temp_file_manager)
             }
             33..=64 => {
-                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<2,_,SubsetMatrix>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths, &mut temp_file_manager)
+                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<2,_,SS>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths, &mut temp_file_manager)
             }
             65..=96 => {
-                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<3,_,SubsetMatrix>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths, &mut temp_file_manager)
+                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<3,_,SS>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths, &mut temp_file_manager)
             }
             97..=128 => {
-                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<4,_,SubsetMatrix>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths, &mut temp_file_manager)
+                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<4,_,SS>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths, &mut temp_file_manager)
             }
             129..=256 => {
-                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<8,_,SubsetMatrix>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths, &mut temp_file_manager)
+                crate::bitpacked_kmer_sorting::build_with_bitpacked_kmer_sorting::<8,_,SS>(input, self.k, self.mem_gb, self.n_threads, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths, &mut temp_file_manager)
             }
             _ => {
                 panic!("k > 256 not supported with a bitpacked sorting algorithm.");
@@ -139,7 +193,9 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingDisk<SS> {
             sbwt.set_lookup_table(lut);
         }
 
-        (sbwt, lcs)
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
+
+        (sbwt, lcs, sufgroups)
     }
 }
 
@@ -179,33 +235,44 @@ impl BitPackedKmerSortingDisk<crate::util::FastXReader> {
 /// Faster and scales better with parallelism than [BitPackedKmerSortingDisk], but takes
 /// more RAM.
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub struct BitPackedKmerSortingMem<SS: SeqStream + Send>{
+pub struct BitPackedKmerSortingMem<IN: SeqStream + Send, SS: SubsetSeq = SubsetMatrix> {
     dedup_batches: bool,
     mem_gb: usize,
-    input: SS,
+    input: IN,
 
     k: usize,
     n_threads: usize,
     build_lcs: bool,
     add_rev_comp: bool,
+    one_orientation: bool,
     build_select_support: bool,
     precalc_length: usize,
     add_all_dummy_paths: bool,
+    _phantom: std::marker::PhantomData<SS>,
 }
 
-impl<SS: SeqStream + Send> BitPackedKmerSortingMem<SS> {
+impl<IN: SeqStream + Send> BitPackedKmerSortingMem<IN, SubsetMatrix> {
 
     /// Initializes the algorithm for a [crate::SeqStream] with a given k and default settings.
     /// - 8 GiB memory
     /// - 4 threads
     /// - no LCS array
     /// - no reverse complements added
+    /// - not a one-orientation index
     /// - no select support
     /// - precalc length min(8,k)
     /// - add_all_dummy_paths = false
     /// - dedup_batches = false
-    pub fn new(input: SS, k: usize) -> Self {
-        Self{input, dedup_batches: false, mem_gb: 8, k, n_threads: 4, build_lcs: false, add_rev_comp: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false}
+    pub fn new(input: IN, k: usize) -> Self {
+        Self{input, dedup_batches: false, mem_gb: 8, k, n_threads: 4, build_lcs: false, add_rev_comp: false, one_orientation: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false, _phantom: std::marker::PhantomData}
+    }
+}
+
+impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BitPackedKmerSortingMem<IN, SS> {
+
+    /// Builds the index with the subset sequence type `T` instead (the default is [SubsetMatrix]).
+    pub fn subset_seq<T: SubsetSeq + Send>(self) -> BitPackedKmerSortingMem<IN, T> {
+        BitPackedKmerSortingMem{dedup_batches: self.dedup_batches, mem_gb: self.mem_gb, input: self.input, k: self.k, n_threads: self.n_threads, build_lcs: self.build_lcs, add_rev_comp: self.add_rev_comp, one_orientation: self.one_orientation, build_select_support: self.build_select_support, precalc_length: self.precalc_length, add_all_dummy_paths: self.add_all_dummy_paths, _phantom: std::marker::PhantomData}
     }
 
     /// Whether to deduplicate k-mer batches before sorting. If the input has many duplicate k-mers, this will reduce the disk space required by the algorithm.
@@ -240,9 +307,36 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingMem<SS> {
     }
 
     /// Whether to add the reverse complement of the input sequences.
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
+    }
+
+    /// Whether to build a one-orientation index: no reverse complements are added, and after
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
+    ///
+    /// The input must have every k-mer in one orientation only (for example unitigs from a
+    /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
+    /// oriented with [optimize_unitig_orientation](crate::optimize_unitig_orientation), so that
+    /// neighbouring k-mers link up.
+    ///
+    /// The run panics if the input has both orientations of some k-mer, or if
+    /// [add_rev_comp](Self::add_rev_comp) is also enabled.
+    pub fn one_orientation(mut self, enable: bool) -> Self {
+        self.one_orientation = enable;
+        self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -267,23 +361,39 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingMem<SS> {
     /// the LCS array if [build_lcs](BitPackedKmerSortingMem::build_lcs) was set, otherwise `None`.
     ///
     /// Panics if k > 256.
-    pub fn run(self) -> (SbwtIndex<SubsetMatrix>, Option<LcsArray>) {
+    pub fn run(self) -> (SbwtIndex<SS>, Option<LcsArray>) {
+        let (sbwt, lcs, _) = self.run_inner(false);
+        (sbwt, lcs)
+    }
+
+    /// Like [run](BitPackedKmerSortingMem::run), and also returns the (k-1)-suffix group marks of the SBWT
+    /// ([Sufgroups](crate::Sufgroups)). The marks come from the same pass over the sorted k-mers
+    /// as the LCS array, without building it.
+    ///
+    /// Panics if k > 256.
+    pub fn run_with_sufgroups(self) -> (SbwtIndex<SS>, Option<LcsArray>, crate::Sufgroups) {
+        let (sbwt, lcs, sufgroups) = self.run_inner(true);
+        (sbwt, lcs, crate::Sufgroups::new(sufgroups.unwrap())) // Built because build_sufgroups is true
+    }
+
+    fn run_inner(self, build_sufgroups: bool) -> (SbwtIndex<SS>, Option<LcsArray>, Option<bitvec::vec::BitVec>) {
+        assert!(!(self.one_orientation && self.add_rev_comp), "one_orientation cannot be combined with add_rev_comp");
         let input = SeqStreamWithPossiblyRevComp::new(self.input, self.add_rev_comp);
-        let (mut sbwt, lcs) = match self.k {
+        let (mut sbwt, lcs, sufgroups) = match self.k {
             0..=32 => {
-                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<1,_,SubsetMatrix>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths)
+                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<1,_,SS>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths)
             }
             33..=64 => {
-                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<2,_,SubsetMatrix>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths)
+                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<2,_,SS>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths)
             }
             65..=96 => {
-                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<3,_,SubsetMatrix>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths)
+                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<3,_,SS>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths)
             }
             97..=128 => {
-                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<4,_,SubsetMatrix>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths)
+                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<4,_,SS>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths)
             }
             129..=256 => {
-                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<8,_,SubsetMatrix>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, self.add_all_dummy_paths)
+                crate::bitpacked_kmer_sorting_mem::build_with_bitpacked_kmer_sorting::<8,_,SS>(input, self.k, self.n_threads, self.mem_gb, self.dedup_batches, self.build_lcs, build_sufgroups, self.add_all_dummy_paths)
             }
             _ => {
                 panic!("k > 256 not supported with a bitpacked sorting algorithm.");
@@ -299,7 +409,9 @@ impl<SS: SeqStream + Send> BitPackedKmerSortingMem<SS> {
             sbwt.set_lookup_table(lut);
         }
 
-        (sbwt, lcs)
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
+
+        (sbwt, lcs, sufgroups)
     }
 }
 
@@ -335,15 +447,42 @@ impl BitPackedKmerSortingMem<crate::util::FastXReader> {
     }
 }
 
+/// The [RevCompProperty](crate::RevCompProperty) of a built index: Closed with the reverse
+/// complements added, Disjoint for a one-orientation build (checked by
+/// [check_built_one_orientation]), Unknown otherwise.
+fn built_rev_comp_property(add_rev_comp: bool, one_orientation: bool) -> crate::RevCompProperty {
+    use crate::RevCompProperty;
+    if add_rev_comp {
+        RevCompProperty::Closed
+    } else if one_orientation {
+        RevCompProperty::Disjoint
+    } else {
+        RevCompProperty::Unknown
+    }
+}
+
+/// For a one-orientation build, checks that the built index is Disjoint
+/// ([SbwtIndex::check_one_orientation]). Panics if the check fails.
+fn check_built_one_orientation<SS: SubsetSeq + Sync>(sbwt: &SbwtIndex<SS>, one_orientation: bool, n_threads: usize) {
+    if one_orientation {
+        log::info!("Checking that no k-mer has its reverse complement in the index");
+        let start_time = std::time::Instant::now();
+        if let Err(e) = sbwt.check_one_orientation(n_threads) {
+            panic!("The input does not give a one-orientation index: {}", e);
+        }
+        log::info!("One-orientation check finished in {:.2} seconds", start_time.elapsed().as_secs_f64());
+    }
+}
+
 /// Wraps a [SeqStream] so that each sequence is sanitized (characters outside of the DNA
 /// alphabet are replaced with the separator `$`) and reversed, which is the form the
 /// bounded suffix sorting construction expects the concatenation to be in.
-struct SanitizedReversedSeqStream<SS: SeqStream + Send> {
-    inner: SS,
+struct SanitizedReversedSeqStream<IN: SeqStream + Send> {
+    inner: IN,
     buf: Vec<u8>,
 }
 
-impl<SS: SeqStream + Send> crate::SeqStream for SanitizedReversedSeqStream<SS> {
+impl<IN: SeqStream + Send> crate::SeqStream for SanitizedReversedSeqStream<IN> {
     fn stream_next(&mut self) -> Option<&[u8]> {
         // `self.inner` and `self.buf` are disjoint fields, so the borrow of the former
         // does not prevent us from writing to the latter.
@@ -361,8 +500,8 @@ impl<SS: SeqStream + Send> crate::SeqStream for SanitizedReversedSeqStream<SS> {
 /// concatenation of the input sequences in memory, and is not limited to k <= 256. Runs in
 /// time O(nk), where n is the length of the input.
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub struct BuildByBoundedSuffixSort<SS: SeqStream + Send> {
-    input: SS,
+pub struct BuildByBoundedSuffixSort<IN: SeqStream + Send, SS: SubsetSeq = SubsetMatrix> {
+    input: IN,
     prefix_length_for_bucket_sort: usize,
     stream_suffix_array_from_disk: bool,
     temp_dir: std::path::PathBuf,
@@ -371,12 +510,14 @@ pub struct BuildByBoundedSuffixSort<SS: SeqStream + Send> {
     n_threads: usize,
     build_lcs: bool,
     add_rev_comp: bool,
+    one_orientation: bool,
     build_select_support: bool,
     precalc_length: usize,
     add_all_dummy_paths: bool,
+    _phantom: std::marker::PhantomData<SS>,
 }
 
-impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
+impl<IN: SeqStream + Send> BuildByBoundedSuffixSort<IN, SubsetMatrix> {
 
     /// Initializes the algorithm for a [crate::SeqStream] with a given k and default settings.
     /// - don't stream suffix array from disk
@@ -384,12 +525,21 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
     /// - 4 threads
     /// - no LCS array
     /// - no reverse complements added
+    /// - not a one-orientation index
     /// - no select support
     /// - precalc length min(8,k)
     /// - add_all_dummy_paths = false
     /// - bucket sort prefix length 4
-    pub fn new(input: SS, k: usize) -> Self {
-        Self{input, stream_suffix_array_from_disk: false, temp_dir: std::path::PathBuf::from("."), prefix_length_for_bucket_sort: 4, k, n_threads: 4, build_lcs: false, add_rev_comp: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false}
+    pub fn new(input: IN, k: usize) -> Self {
+        Self{input, stream_suffix_array_from_disk: false, temp_dir: std::path::PathBuf::from("."), prefix_length_for_bucket_sort: 4, k, n_threads: 4, build_lcs: false, add_rev_comp: false, one_orientation: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false, _phantom: std::marker::PhantomData}
+    }
+}
+
+impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByBoundedSuffixSort<IN, SS> {
+
+    /// Builds the index with the subset sequence type `T` instead (the default is [SubsetMatrix]).
+    pub fn subset_seq<T: SubsetSeq + Send>(self) -> BuildByBoundedSuffixSort<IN, T> {
+        BuildByBoundedSuffixSort{input: self.input, prefix_length_for_bucket_sort: self.prefix_length_for_bucket_sort, stream_suffix_array_from_disk: self.stream_suffix_array_from_disk, temp_dir: self.temp_dir, k: self.k, n_threads: self.n_threads, build_lcs: self.build_lcs, add_rev_comp: self.add_rev_comp, one_orientation: self.one_orientation, build_select_support: self.build_select_support, precalc_length: self.precalc_length, add_all_dummy_paths: self.add_all_dummy_paths, _phantom: std::marker::PhantomData}
     }
 
     /// Set the length of the prefix used to bucket the contexts before sorting them.
@@ -430,9 +580,36 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
     }
 
     /// Whether to add the reverse complement of the input sequences.
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
+    }
+
+    /// Whether to build a one-orientation index: no reverse complements are added, and after
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
+    ///
+    /// The input must have every k-mer in one orientation only (for example unitigs from a
+    /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
+    /// oriented with [optimize_unitig_orientation](crate::optimize_unitig_orientation), so that
+    /// neighbouring k-mers link up.
+    ///
+    /// The run panics if the input has both orientations of some k-mer, or if
+    /// [add_rev_comp](Self::add_rev_comp) is also enabled.
+    pub fn one_orientation(mut self, enable: bool) -> Self {
+        self.one_orientation = enable;
+        self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -458,7 +635,21 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
     ///
     /// The input sequences are first read into a single concatenation in memory, separated by
     /// the `$` character and preceded by the sentinel `#`.
-    pub fn run(self) -> (SbwtIndex<SubsetMatrix>, Option<LcsArray>) {
+    pub fn run(self) -> (SbwtIndex<SS>, Option<LcsArray>) {
+        let (sbwt, lcs, _) = self.run_inner(false);
+        (sbwt, lcs)
+    }
+
+    /// Like [run](BuildByBoundedSuffixSort::run), and also returns the (k-1)-suffix group marks of the SBWT
+    /// ([Sufgroups](crate::Sufgroups)). The marks come from the same pass as the LCS array,
+    /// without building it.
+    pub fn run_with_sufgroups(self) -> (SbwtIndex<SS>, Option<LcsArray>, crate::Sufgroups) {
+        let (sbwt, lcs, sufgroups) = self.run_inner(true);
+        (sbwt, lcs, crate::Sufgroups::new(sufgroups.unwrap())) // Built because build_sufgroups is true
+    }
+
+    fn run_inner(self, build_sufgroups: bool) -> (SbwtIndex<SS>, Option<LcsArray>, Option<bitvec::vec::BitVec>) {
+        assert!(!(self.one_orientation && self.add_rev_comp), "one_orientation cannot be combined with add_rev_comp");
         let input = SeqStreamWithPossiblyRevComp::new(self.input, self.add_rev_comp);
         let mut input = SanitizedReversedSeqStream{ inner: input, buf: Vec::<u8>::new() };
 
@@ -466,8 +657,8 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
         crate::build_by_suffix_sorting::preprocessing::concatenate_sequences(&mut input, &mut concatenation).unwrap();
 
         let mut temp_file_manager = crate::tempfile::TempFileManager::new(&self.temp_dir);
-        let crate::build_by_suffix_sorting::Output{mut sbwt, lcs, counts: _} =
-            crate::build_by_suffix_sorting::build_with_bounded_suffix_array::<SubsetMatrix>(
+        let (crate::build_by_suffix_sorting::Output{mut sbwt, lcs, counts: _}, sufgroups) =
+            crate::build_by_suffix_sorting::build_with_bounded_suffix_array_impl::<SS>(
                 self.n_threads,
                 concatenation,
                 self.k,
@@ -475,6 +666,7 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
                 self.build_lcs,
                 self.add_all_dummy_paths,
                 false, // Counts are not part of the return value of this interface
+                build_sufgroups,
                 self.stream_suffix_array_from_disk,
                 &mut temp_file_manager,
             );
@@ -488,7 +680,9 @@ impl<SS: SeqStream + Send> BuildByBoundedSuffixSort<SS> {
             sbwt.set_lookup_table(lut);
         }
 
-        (sbwt, lcs)
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
+
+        (sbwt, lcs, sufgroups)
     }
 }
 
@@ -534,8 +728,8 @@ impl BuildByBoundedSuffixSort<crate::util::FastXReader> {
 /// `libsais` crate as a dependency. The other construction algorithms are always available.
 #[cfg(feature = "libsais")]
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub struct BuildByLibsais<SS: SeqStream + Send> {
-    input: SS,
+pub struct BuildByLibsais<IN: SeqStream + Send, SS: SubsetSeq = SubsetMatrix> {
+    input: IN,
     stream_suffix_array_from_disk: bool,
     temp_dir: std::path::PathBuf,
 
@@ -543,23 +737,35 @@ pub struct BuildByLibsais<SS: SeqStream + Send> {
     n_threads: usize,
     build_lcs: bool,
     add_rev_comp: bool,
+    one_orientation: bool,
     build_select_support: bool,
     precalc_length: usize,
     add_all_dummy_paths: bool,
+    _phantom: std::marker::PhantomData<SS>,
 }
 
 #[cfg(feature = "libsais")]
-impl<SS: SeqStream + Send> BuildByLibsais<SS> {
+impl<IN: SeqStream + Send> BuildByLibsais<IN, SubsetMatrix> {
 
     /// Initializes the algorithm for a [crate::SeqStream] with a given k and default settings.
     /// - 4 threads
     /// - no LCS array
     /// - no reverse complements added
+    /// - not a one-orientation index
     /// - no select support
     /// - precalc length min(8,k)
     /// - add_all_dummy_paths = false
-    pub fn new(input: SS, k: usize) -> Self {
-        Self{input, stream_suffix_array_from_disk: false, temp_dir: std::path::PathBuf::from("."), k, n_threads: 4, build_lcs: false, add_rev_comp: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false}
+    pub fn new(input: IN, k: usize) -> Self {
+        Self{input, stream_suffix_array_from_disk: false, temp_dir: std::path::PathBuf::from("."), k, n_threads: 4, build_lcs: false, add_rev_comp: false, one_orientation: false, build_select_support: false, precalc_length: std::cmp::min(8, k), add_all_dummy_paths: false, _phantom: std::marker::PhantomData}
+    }
+}
+
+#[cfg(feature = "libsais")]
+impl<IN: SeqStream + Send, SS: SubsetSeq + Send + Sync> BuildByLibsais<IN, SS> {
+
+    /// Builds the index with the subset sequence type `T` instead (the default is [SubsetMatrix]).
+    pub fn subset_seq<T: SubsetSeq + Send>(self) -> BuildByLibsais<IN, T> {
+        BuildByLibsais{input: self.input, stream_suffix_array_from_disk: self.stream_suffix_array_from_disk, temp_dir: self.temp_dir, k: self.k, n_threads: self.n_threads, build_lcs: self.build_lcs, add_rev_comp: self.add_rev_comp, one_orientation: self.one_orientation, build_select_support: self.build_select_support, precalc_length: self.precalc_length, add_all_dummy_paths: self.add_all_dummy_paths, _phantom: std::marker::PhantomData}
     }
 
     /// Whether to stream the suffix array from disk.
@@ -594,9 +800,36 @@ impl<SS: SeqStream + Send> BuildByLibsais<SS> {
     }
 
     /// Whether to add the reverse complement of the input sequences.
+    /// The index is then [RevCompProperty::Closed](crate::RevCompProperty::Closed) (see [Self::rev_comp_property]).
     pub fn add_rev_comp(mut self, enable: bool) -> Self {
         self.add_rev_comp = enable;
         self
+    }
+
+    /// Whether to build a one-orientation index: no reverse complements are added, and after
+    /// construction the index is checked with [check_one_orientation](SbwtIndex::check_one_orientation).
+    /// The index is then [RevCompProperty::Disjoint](crate::RevCompProperty::Disjoint) (see
+    /// [Self::rev_comp_property]), so that queries search both orientations of a k-mer.
+    ///
+    /// The input must have every k-mer in one orientation only (for example unitigs from a
+    /// canonical de Bruijn graph, such as GGCAT's); the index is smallest when the sequences are
+    /// oriented with [optimize_unitig_orientation](crate::optimize_unitig_orientation), so that
+    /// neighbouring k-mers link up.
+    ///
+    /// The run panics if the input has both orientations of some k-mer, or if
+    /// [add_rev_comp](Self::add_rev_comp) is also enabled.
+    pub fn one_orientation(mut self, enable: bool) -> Self {
+        self.one_orientation = enable;
+        self
+    }
+
+    /// The [RevCompProperty](crate::RevCompProperty) of the index that the run builds, from the
+    /// settings: Closed with [add_rev_comp](Self::add_rev_comp), Disjoint with
+    /// [one_orientation](Self::one_orientation) (the run checks it and panics if not), Unknown
+    /// otherwise. To be kept with the index, e.g. in
+    /// [SbwtIndexVariant](crate::sbwt_index_variant::SbwtIndexVariant).
+    pub fn rev_comp_property(&self) -> crate::RevCompProperty {
+        built_rev_comp_property(self.add_rev_comp, self.one_orientation)
     }
 
     /// Set the length of the prefix in the prefix lookup table.
@@ -623,7 +856,21 @@ impl<SS: SeqStream + Send> BuildByLibsais<SS> {
     /// The input sequences are first read into a single concatenation in memory, separated by
     /// the `$` character and preceded by the sentinel `#`. A suffix array of the concatenation is
     /// then built with `libsais` and passed to [crate::build_by_suffix_sorting::build].
-    pub fn run(self) -> (SbwtIndex<SubsetMatrix>, Option<LcsArray>) {
+    pub fn run(self) -> (SbwtIndex<SS>, Option<LcsArray>) {
+        let (sbwt, lcs, _) = self.run_inner(false);
+        (sbwt, lcs)
+    }
+
+    /// Like [run](BuildByLibsais::run), and also returns the (k-1)-suffix group marks of the SBWT
+    /// ([Sufgroups](crate::Sufgroups)). The marks come from the same pass as the LCS array,
+    /// without building it.
+    pub fn run_with_sufgroups(self) -> (SbwtIndex<SS>, Option<LcsArray>, crate::Sufgroups) {
+        let (sbwt, lcs, sufgroups) = self.run_inner(true);
+        (sbwt, lcs, crate::Sufgroups::new(sufgroups.unwrap())) // Built because build_sufgroups is true
+    }
+
+    fn run_inner(self, build_sufgroups: bool) -> (SbwtIndex<SS>, Option<LcsArray>, Option<bitvec::vec::BitVec>) {
+        assert!(!(self.one_orientation && self.add_rev_comp), "one_orientation cannot be combined with add_rev_comp");
         let input = SeqStreamWithPossiblyRevComp::new(self.input, self.add_rev_comp);
         let mut input = SanitizedReversedSeqStream{ inner: input, buf: Vec::<u8>::new() };
 
@@ -634,8 +881,8 @@ impl<SS: SeqStream + Send> BuildByLibsais<SS> {
         let suffix_array = libsais_suffix_array(&concatenation, self.n_threads);
         let mut temp_file_manager = crate::tempfile::TempFileManager::new(&self.temp_dir);
 
-        let crate::build_by_suffix_sorting::Output{mut sbwt, lcs, counts: _} =
-            crate::build_by_suffix_sorting::build::<SubsetMatrix>(
+        let (crate::build_by_suffix_sorting::Output{mut sbwt, lcs, counts: _}, sufgroups) =
+            crate::build_by_suffix_sorting::build_impl::<SS>(
                 self.n_threads,
                 concatenation,
                 length,
@@ -644,6 +891,7 @@ impl<SS: SeqStream + Send> BuildByLibsais<SS> {
                 self.build_lcs,
                 self.add_all_dummy_paths,
                 false, // Counts are not part of the return value of this interface
+                build_sufgroups,
                 self.stream_suffix_array_from_disk,
                 &mut temp_file_manager,
             );
@@ -657,7 +905,9 @@ impl<SS: SeqStream + Send> BuildByLibsais<SS> {
             sbwt.set_lookup_table(lut);
         }
 
-        (sbwt, lcs)
+        check_built_one_orientation(&sbwt, self.one_orientation, self.n_threads);
+
+        (sbwt, lcs, sufgroups)
     }
 }
 
@@ -777,6 +1027,182 @@ mod tests {
             }
         }
     }
+
+    /// Building with another subset sequence type (here the interleaved matrix) must give the
+    /// index that converting the bit matrix gives, as transform-index does, with and without
+    /// select support.
+    #[test]
+    fn subset_seq_type_matches_conversion() {
+        use crate::SubsetInterleavedMatrix;
+        let k = 5;
+        let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| {
+            crate::util::gen_random_dna_string(50 + 7 * i as usize, 4321 + i)
+        }).collect();
+
+        // The bit matrix index converted to the interleaved matrix.
+        fn convert(sbwt: SbwtIndex<SubsetMatrix>) -> SbwtIndex<SubsetInterleavedMatrix> {
+            let had_select = sbwt.sbwt().has_select_support();
+            let (ss, n_kmers, k, c, lut) = sbwt.into_parts();
+            let mut ss = SubsetInterleavedMatrix::new_from_bit_vectors(ss.into_bitvectors());
+            if had_select {
+                ss.build_select();
+            }
+            SbwtIndex::from_parts(ss, n_kmers, k, c, lut)
+        }
+
+        for select in [false, true] {
+            let (matrix, matrix_lcs) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).build_lcs(true).build_select_support(select).run();
+            let expected = convert(matrix);
+
+            let (mem, mem_lcs) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k)
+                .subset_seq::<SubsetInterleavedMatrix>().build_lcs(true).build_select_support(select).run();
+            let (disk, disk_lcs) = BitPackedKmerSortingDisk::new_from_vecs(&seqs, k)
+                .subset_seq::<SubsetInterleavedMatrix>().build_lcs(true).build_select_support(select)
+                .temp_dir(&std::env::temp_dir()).run();
+            let (bounded, bounded_lcs) = BuildByBoundedSuffixSort::new_from_vecs(&seqs, k)
+                .subset_seq::<SubsetInterleavedMatrix>().build_lcs(true).build_select_support(select).run();
+
+            for (built, lcs) in [(&mem, &mem_lcs), (&disk, &disk_lcs), (&bounded, &bounded_lcs)] {
+                assert_eq!(built.sbwt().has_select_support(), select);
+                assert_eq!(*built, expected);
+                assert_eq!(*lcs, matrix_lcs);
+            }
+
+            #[cfg(feature = "libsais")]
+            {
+                let (libsais, libsais_lcs) = BuildByLibsais::new_from_vecs(&seqs, k)
+                    .subset_seq::<SubsetInterleavedMatrix>().build_lcs(true).build_select_support(select).run();
+                assert_eq!(libsais, expected);
+                assert_eq!(libsais_lcs, matrix_lcs);
+            }
+        }
+    }
+
+    /// For every builder: run_with_sufgroups gives the index and the LCS array that run gives with
+    /// the same settings, and the suffix group marks of the de Bruijn graph of that index (computed
+    /// by Dbg from the LCS array and, separately, without it).
+    #[test]
+    fn run_with_sufgroups_matches_dbg() {
+        let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| {
+            crate::util::gen_random_dna_string(50 + 7 * i as usize, 999 + i)
+        }).collect();
+
+        // The (k-1)-suffix group marks of `sbwt` by Dbg, without and (if given) with the LCS array.
+        fn dbg_marks(sbwt: &SbwtIndex<SubsetMatrix>, lcs: Option<&LcsArray>) -> bitvec::vec::BitVec {
+            let mut sbwt = sbwt.clone();
+            sbwt.build_select();
+            let without_lcs = crate::dbg::Dbg::new(&sbwt, None, 2).k_minus_1_marks().clone();
+            if let Some(lcs) = lcs {
+                assert_eq!(*crate::dbg::Dbg::new(&sbwt, Some(lcs), 2).k_minus_1_marks(), without_lcs);
+            }
+            without_lcs
+        }
+
+        // Builds with `run` and `run_with_sufgroups` with the same settings and compares them.
+        macro_rules! check {
+            ($name:expr, $builder:expr, $case:expr) => {{
+                let (sbwt, lcs) = $builder.run();
+                let (s_sbwt, s_lcs, sufgroups) = $builder.run_with_sufgroups();
+                let case = format!("{}, {}", $name, $case);
+                assert_eq!(s_sbwt, sbwt, "{}", case);
+                assert_eq!(s_lcs, lcs, "{}", case);
+                assert_eq!(*sufgroups.marks(), dbg_marks(&sbwt, lcs.as_ref()), "{}", case);
+            }};
+        }
+
+        for k in [3, 5, 31, 32] { // The k-mer sorting builders need k >= 3
+            for add_all_dummy_paths in [false, true] {
+                // Several thread counts, so that the regions of the threads are joined in
+                // different places
+                for (build_lcs, n_threads) in [(false, 1), (true, 1), (false, 3), (true, 3), (false, 16), (true, 16)] {
+                    let case = format!("k = {}, all dummies = {}, build_lcs = {}, threads = {}", k, add_all_dummy_paths, build_lcs, n_threads);
+                    check!("mem", BitPackedKmerSortingMem::new_from_vecs(&seqs, k).n_threads(n_threads)
+                        .build_lcs(build_lcs).add_all_dummy_paths(add_all_dummy_paths), case);
+                    check!("disk", BitPackedKmerSortingDisk::new_from_vecs(&seqs, k).n_threads(n_threads)
+                        .build_lcs(build_lcs).add_all_dummy_paths(add_all_dummy_paths).temp_dir(&std::env::temp_dir()), case);
+                    // The suffix sorting builders build a wrong SBWT with 16 threads at k = 3 on this
+                    // input (see bounded_suffix_sort_many_threads_small_input), so that case is left out
+                    if !(k == 3 && n_threads == 16) {
+                        check!("bounded", BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).n_threads(n_threads)
+                            .build_lcs(build_lcs).add_all_dummy_paths(add_all_dummy_paths), case);
+                        #[cfg(feature = "libsais")]
+                        check!("libsais", BuildByLibsais::new_from_vecs(&seqs, k).n_threads(n_threads)
+                            .build_lcs(build_lcs).add_all_dummy_paths(add_all_dummy_paths), case);
+                    }
+                }
+            }
+        }
+    }
+
+    /// one_orientation(true) on every builder gives the index that the plain build gives, and the
+    /// builder tells Disjoint; add_rev_comp(true) Closed, the plain build Unknown; a one-orientation
+    /// build of an input with both orientations of a k-mer panics.
+    #[test]
+    fn one_orientation_builds_and_marks() {
+        use crate::RevCompProperty;
+        let k = 31;
+        let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| {
+            crate::util::gen_random_dna_string(50 + 7 * i as usize, 777 + i)
+        }).collect();
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).rev_comp_property(), RevCompProperty::Unknown);
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).rev_comp_property(), RevCompProperty::Closed);
+        assert_eq!(BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        assert_eq!(BitPackedKmerSortingDisk::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        assert_eq!(BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+        let (expected, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run();
+
+        let (mem, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run();
+        let (disk, _) = BitPackedKmerSortingDisk::new_from_vecs(&seqs, k).one_orientation(true).temp_dir(&std::env::temp_dir()).run();
+        let (bounded, _) = BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).one_orientation(true).run();
+        let (with_sufgroups, _, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).one_orientation(true).run_with_sufgroups();
+        for built in [&mem, &disk, &bounded, &with_sufgroups] {
+            assert_eq!(*built, expected);
+        }
+        #[cfg(feature = "libsais")]
+        {
+            assert_eq!(BuildByLibsais::new_from_vecs(&seqs, k).one_orientation(true).rev_comp_property(), RevCompProperty::Disjoint);
+            let (libsais, _) = BuildByLibsais::new_from_vecs(&seqs, k).one_orientation(true).run();
+            assert_eq!(libsais, expected);
+        }
+        // A piece in both orientations
+        let mut redundant = seqs.clone();
+        let mut rc = seqs[2][5..45].to_vec();
+        crate::util::reverse_complement_in_place(&mut rc);
+        redundant.push(rc);
+        let result = std::panic::catch_unwind(|| BitPackedKmerSortingMem::new_from_vecs(&redundant, k).one_orientation(true).run());
+        assert!(result.is_err());
+    }
+
+    /// one_orientation(true) together with add_rev_comp(true) panics.
+    #[test]
+    #[should_panic(expected = "cannot be combined with add_rev_comp")]
+    fn one_orientation_with_add_rev_comp_panics() {
+        let seqs = vec![crate::util::gen_random_dna_string(100, 1)];
+        BitPackedKmerSortingMem::new_from_vecs(&seqs, 31).one_orientation(true).add_rev_comp(true).run();
+    }
+
+    /// The suffix sorting builders with many threads on a small input: found 2026-11-24, with 16
+    /// threads at k = 3 BuildByBoundedSuffixSort builds 61 nodes instead of 65 (correct with 1, 3
+    /// and 8 threads, and at k = 5 and 31). Not fixed yet.
+    #[test]
+    #[ignore = "known bug: the suffix sorting builders with 16 threads at k = 3 on a small input build a wrong SBWT"]
+    fn bounded_suffix_sort_many_threads_small_input() {
+        let seqs: Vec<Vec<u8>> = (0..8_u64).map(|i| {
+            crate::util::gen_random_dna_string(50 + 7 * i as usize, 999 + i)
+        }).collect();
+        for k in [3, 5, 31] {
+            let (reference, _) = BitPackedKmerSortingMem::new_from_vecs(&seqs, k).run();
+            for n_threads in [1, 3, 8, 16] {
+                let (bounded, _) = BuildByBoundedSuffixSort::new_from_vecs(&seqs, k).n_threads(n_threads).run();
+                assert_eq!(bounded, reference, "bounded, k = {}, threads = {}", k, n_threads);
+                #[cfg(feature = "libsais")]
+                {
+                    let (libsais, _) = BuildByLibsais::new_from_vecs(&seqs, k).n_threads(n_threads).run();
+                    assert_eq!(libsais, reference, "libsais, k = {}, threads = {}", k, n_threads);
+                }
+            }
+        }
+    }
 }
 
 /// Sort and deduplicate the reverse k-mers of the input sequences into a file on disk, to be later
@@ -821,24 +1247,25 @@ pub fn sort_and_dedup_kmers_into_file<SS: crate::SubsetSeq + Send, IN: SeqStream
 /// The input files are not deleted.
 pub fn build_from_kmers_on_disk<SS: crate::SubsetSeq + Send>(k: usize, n_threads: usize, build_lcs: bool, temp_dir: &Path, kmers_file: &Path, first_mers_file: Option<&Path>) -> (SbwtIndex::<SS>, Option<LcsArray>) {
     let mut tfm = TempFileManager::new(temp_dir);
-    match k {
+    let (sbwt, lcs, _) = match k {
         0..=32 => {
-            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<1, SS>(k, n_threads, build_lcs, &mut tfm, kmers_file, first_mers_file)
+            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<1, SS>(k, n_threads, build_lcs, false, &mut tfm, kmers_file, first_mers_file)
         }
         33..=64 => {
-            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<2, SS>(k, n_threads, build_lcs, &mut tfm, kmers_file, first_mers_file)
+            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<2, SS>(k, n_threads, build_lcs, false, &mut tfm, kmers_file, first_mers_file)
         }
         65..=96 => {
-            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<3, SS>(k, n_threads, build_lcs, &mut tfm, kmers_file, first_mers_file)
+            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<3, SS>(k, n_threads, build_lcs, false, &mut tfm, kmers_file, first_mers_file)
         }
         97..=128 => {
-            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<4, SS>(k, n_threads, build_lcs, &mut tfm, kmers_file, first_mers_file)
+            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<4, SS>(k, n_threads, build_lcs, false, &mut tfm, kmers_file, first_mers_file)
         }
         129..=256 => {
-            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<8, SS>(k, n_threads, build_lcs, &mut tfm, kmers_file, first_mers_file)
+            crate::bitpacked_kmer_sorting::build_from_kmers_on_disk::<8, SS>(k, n_threads, build_lcs, false, &mut tfm, kmers_file, first_mers_file)
         }
         _ => {
             panic!("k > 256 not supported with bitpacked sorting algorithm.");
         }
-    }
+    };
+    (sbwt, lcs)
 }

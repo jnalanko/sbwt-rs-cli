@@ -3,10 +3,12 @@ mod common;
 mod merge;
 mod intersect_difference;
 mod dummy_chains;
+mod canonical;
 
 pub use interleaving::{MergeInterleaving, ThreeWayInterleaving, result_k_minus_1_marks};
 pub use merge::{merge, merge_without_cleanup, merge_with_removed_positions};
 pub use intersect_difference::{intersect, intersect_with_removed_positions, difference, difference_with_removed_positions, filter, filter_with_removed_positions};
+pub use canonical::{found_in_either_orientation, canonical_intersect, canonical_difference, canonical_union_filter, canonical_union_rebuild};
 
 #[cfg(test)]
 mod tests {
@@ -124,6 +126,63 @@ mod tests {
         // Pair of vectors into vector of pairs
         zeros_before.into_iter().zip(s_ranges).collect()
         
+    }
+
+    /// The RevCompProperty of the result of a set operation (RevCompProperty::of_union and the
+    /// functions after it): Closed when both inputs are Closed (of a filter: never); Disjoint for an
+    /// intersection with a Disjoint index and for a difference or filter of one; otherwise Unknown.
+    /// Each is what the check finds on the result, where it is not Unknown.
+    #[test]
+    fn rev_comp_property_of_results() {
+        use crate::RevCompProperty::{self, *};
+        let k = 21;
+        let seq1 = crate::util::gen_random_dna_string(300, 41);
+        let mut seq2 = seq1[100..].to_vec();
+        seq2.extend(crate::util::gen_random_dna_string(200, 42));
+        let build = |seq: &[u8], p: RevCompProperty| {
+            let input = [seq];
+            let b = BitPackedKmerSortingMem::new_from_slices(&input, k).build_select_support(true);
+            let b = match p {
+                Unknown => b,
+                Closed => b.add_rev_comp(true),
+                Disjoint => b.one_orientation(true),
+            };
+            assert_eq!(b.rev_comp_property(), p);
+            b.run().0
+        };
+        // The property predicted, as the check finds it on the result unless Unknown
+        let check = |result: &SbwtIndex<SubsetMatrix>, predicted: RevCompProperty, what: &str| {
+            if predicted != Unknown {
+                assert_eq!(result.find_rev_comp_property(2, None), predicted, "{}", what);
+            }
+        };
+        let all = [Unknown, Closed, Disjoint];
+        for p1 in all {
+            for p2 in all {
+                let (a, b) = (build(&seq1, p1), build(&seq2, p2));
+                let plan = || Arc::new(MergeInterleaving::new(&a, &b, false, 2));
+                let what = format!("{:?} {:?}", p1, p2);
+                check(&merge(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2), RevCompProperty::of_union(p1, p2), &what);
+                check(&merge_without_cleanup(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, 2), RevCompProperty::of_union(p1, p2), &what);
+                check(&intersect(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap(), RevCompProperty::of_intersection(p1, p2), &what);
+                check(&difference(Arc::new(a.clone()), Arc::new(b.clone()), plan(), 4, false, 2).unwrap(), RevCompProperty::of_difference(p1, p2), &what);
+            }
+            let a = build(&seq1, p1);
+            let keep = bitvec::bitvec![u64, bitvec::order::Lsb0; 1; a.n_sets()];
+            check(&filter(Arc::new(a.clone()), keep, None, 4, false, 2).unwrap(), RevCompProperty::of_filter(p1), &format!("filter {:?}", p1));
+        }
+        // The rules themselves
+        assert_eq!(RevCompProperty::of_union(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_union(Disjoint, Disjoint), Unknown);
+        assert_eq!(RevCompProperty::of_union(Closed, Unknown), Unknown);
+        assert_eq!(RevCompProperty::of_intersection(Unknown, Disjoint), Disjoint);
+        assert_eq!(RevCompProperty::of_intersection(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_intersection(Closed, Unknown), Unknown);
+        assert_eq!(RevCompProperty::of_difference(Disjoint, Closed), Disjoint);
+        assert_eq!(RevCompProperty::of_difference(Unknown, Disjoint), Unknown);
+        assert_eq!(RevCompProperty::of_difference(Closed, Closed), Closed);
+        assert_eq!(RevCompProperty::of_filter(Disjoint), Disjoint);
+        assert_eq!(RevCompProperty::of_filter(Closed), Unknown);
     }
 
     // ── Merge helpers ──────────────────────────────────────────────────
