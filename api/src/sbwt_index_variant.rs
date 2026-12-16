@@ -4,7 +4,7 @@ use std::io::Write;
 
 use std::ops::Range;
 
-use crate::{KmerLookupIndex, LcsArray, MatchingStatisticsBvIndex, MatchingStatisticsIterator, PrefixLookupTable, RevCompProperty, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, Sufgroups, compact_int_vector::CompactIntVector, dbg::Dbg};
+use crate::{KmerLookupIndex, LcsArray, MatchingStatisticsBvIndex, MatchingStatisticsIterator, Orientation, PrefixLookupTable, RevCompProperty, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, Sufgroups, compact_int_vector::CompactIntVector, dbg::Dbg};
 
 /// The suffix of the type identifier in the file of a [RevCompProperty::Closed] index.
 pub const REV_COMP_CLOSED_SUFFIX: &[u8] = b"/rc-closed";
@@ -330,7 +330,10 @@ impl SbwtIndexVariant {
     /// [SbwtIndex::lookup_kmers], every k-mer searched from scratch. In both orientations, a
     /// k-mer is found if it or its reverse complement is in the index (the rank of the k-mer if it
     /// is there, else that of its reverse complement).
-    pub fn lookup_kmers(&self, queries: &[&[u8]], sufgroups: Option<&Sufgroups>, both_orientations: Option<bool>) -> Vec<Vec<Option<usize>>> {
+    ///
+    /// The result of a k-mer found is its colex rank and the orientation found:
+    /// [Orientation::Reverse] if the colex rank is that of the reverse complement of the k-mer.
+    pub fn lookup_kmers(&self, queries: &[&[u8]], sufgroups: Option<&Sufgroups>, both_orientations: Option<bool>) -> Vec<Vec<Option<(usize, Orientation)>>> {
         let both = self.searches_both_orientations(both_orientations);
         with_index!(self, sbwt => match sufgroups {
             Some(sufgroups) => KmerLookupIndex::new(sbwt, sufgroups, both).streaming_search(queries),
@@ -342,7 +345,7 @@ impl SbwtIndexVariant {
     /// forward only with [SbwtIndex::lookup_ranks]; in both orientations from the matching
     /// statistics in both orientations, where a match of length k at the end of a k-mer is the
     /// k-mer (its interval) or, if only that is in the index, its reverse complement.
-    pub fn lookup_kmers_with_lcs(&self, queries: &[&[u8]], lcs: &LcsArray, both_orientations: Option<bool>) -> Vec<Vec<Option<usize>>> {
+    pub fn lookup_kmers_with_lcs(&self, queries: &[&[u8]], lcs: &LcsArray, both_orientations: Option<bool>) -> Vec<Vec<Option<(usize, Orientation)>>> {
         let both = self.searches_both_orientations(both_orientations);
         with_index!(self, sbwt => lookup_kmers_with_lcs(sbwt, lcs, queries, both))
     }
@@ -364,12 +367,29 @@ impl SbwtIndexVariant {
         with_index!(self, sbwt => MatchingStatisticsIndex { canonical, ..MatchingStatisticsIndex::new(sbwt, lcs) }.matching_statistics_batched_with(queries, on_result))
     }
 
+    /// [SbwtIndexVariant::matching_statistics_batched_with] with the orientation of each interval,
+    /// given to `on_result(query, position, match_len, interval, orientation)`, with
+    /// [Orientation::Reverse] if the interval is that of the reverse complement of the match:
+    /// [MatchingStatisticsIndex::matching_statistics_batched_oriented_with].
+    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], lcs: &LcsArray, both_orientations: Option<bool>, on_result: impl FnMut(usize, usize, usize, &Range<usize>, Orientation)) {
+        let canonical = self.searches_both_orientations(both_orientations);
+        with_index!(self, sbwt => MatchingStatisticsIndex { canonical, ..MatchingStatisticsIndex::new(sbwt, lcs) }.matching_statistics_batched_oriented_with(queries, on_result))
+    }
+
     /// The matching statistics of every query with the suffix-group bit vector, given to
     /// `on_result(query, position, match_len, interval)`:
     /// [MatchingStatisticsBvIndex::matching_statistics_batched_with], in both orientations as there.
     pub fn matching_statistics_bv_batched_with(&self, queries: &[&[u8]], sufgroups: &Sufgroups, both_orientations: Option<bool>, on_result: impl FnMut(usize, usize, usize, &Range<usize>)) {
         let both = self.searches_both_orientations(both_orientations);
         with_index!(self, sbwt => MatchingStatisticsBvIndex::new(sbwt, sufgroups, both).matching_statistics_batched_with(queries, on_result))
+    }
+
+    /// [SbwtIndexVariant::matching_statistics_bv_batched_with] with the orientation of each
+    /// interval, as in [SbwtIndexVariant::matching_statistics_batched_oriented_with]:
+    /// [MatchingStatisticsBvIndex::matching_statistics_batched_oriented_with].
+    pub fn matching_statistics_bv_batched_oriented_with(&self, queries: &[&[u8]], sufgroups: &Sufgroups, both_orientations: Option<bool>, on_result: impl FnMut(usize, usize, usize, &Range<usize>, Orientation)) {
+        let both = self.searches_both_orientations(both_orientations);
+        with_index!(self, sbwt => MatchingStatisticsBvIndex::new(sbwt, sufgroups, both).matching_statistics_batched_oriented_with(queries, on_result))
     }
 
     /// The matching statistics of `query` with the LCS array, one position at a time in constant
@@ -417,17 +437,20 @@ impl Iterator for MatchingStatisticsVariantIterator<'_, '_> {
 // The colex rank of every k-mer of every query with the LCS array, None if not found: forward only
 // (SbwtIndex::lookup_ranks), or in both orientations from the matching statistics in both
 // orientations: a match of length k at the end of a k-mer is the k-mer (its interval) or, if only
-// that is in the index, its reverse complement (the interval of the reverse complement).
-fn lookup_kmers_with_lcs<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<usize>>> {
+// that is in the index, its reverse complement (the interval of the reverse complement). Each rank
+// is given with the orientation found, Reverse if it is that of the reverse complement.
+fn lookup_kmers_with_lcs<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<(usize, Orientation)>>> {
     if !both_orientations {
-        return sbwt.lookup_ranks(queries, Some(lcs));
+        return sbwt.lookup_ranks(queries, Some(lcs)).into_iter().map(|read| {
+            read.into_iter().map(|found| found.map(|colex| (colex, Orientation::Forward))).collect()
+        }).collect();
     }
     let k = sbwt.k();
-    let mut results: Vec<Vec<Option<usize>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
-    MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(sbwt, lcs) }.matching_statistics_batched_with(queries, |r, i, d, interval| {
+    let mut results: Vec<Vec<Option<(usize, Orientation)>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
+    MatchingStatisticsIndex { canonical: true, ..MatchingStatisticsIndex::new(sbwt, lcs) }.matching_statistics_batched_oriented_with(queries, |r, i, d, interval, orientation| {
         if d == k {
             debug_assert_eq!(interval.len(), 1);
-            results[r][i + 1 - k] = Some(interval.start);
+            results[r][i + 1 - k] = Some((interval.start, orientation));
         }
     });
     results
@@ -552,6 +575,15 @@ mod tests {
                     let mut with_bv: Vec<Vec<(usize, Range<usize>)>> = vec![vec![]; queries.len()];
                     variant.matching_statistics_bv_batched_with(&queries, &sufgroups, choice, |r, _, d, interval| with_bv[r].push((d, interval.clone())));
                     assert_eq!(with_bv, expected_ms, "{}, matching statistics with the BV", what);
+                    // The same with the orientations
+                    let expected_oriented: Vec<Vec<(usize, Range<usize>, Orientation)>> = queries.iter().map(|q| engine.matching_statistics_oriented(q)).collect();
+                    assert_eq!(expected_oriented.iter().flatten().any(|x| x.2 == Orientation::Reverse), both, "{}", what);
+                    let mut with_lcs: Vec<Vec<(usize, Range<usize>, Orientation)>> = vec![vec![]; queries.len()];
+                    variant.matching_statistics_batched_oriented_with(&queries, &lcs, choice, |r, _, d, interval, orientation| with_lcs[r].push((d, interval.clone(), orientation)));
+                    assert_eq!(with_lcs, expected_oriented, "{}, matching statistics with orientations", what);
+                    let mut with_bv: Vec<Vec<(usize, Range<usize>, Orientation)>> = vec![vec![]; queries.len()];
+                    variant.matching_statistics_bv_batched_oriented_with(&queries, &sufgroups, choice, |r, _, d, interval, orientation| with_bv[r].push((d, interval.clone(), orientation)));
+                    assert_eq!(with_bv, expected_oriented, "{}, matching statistics with orientations and the BV", what);
                 }
             }
         }

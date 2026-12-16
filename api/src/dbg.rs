@@ -826,7 +826,7 @@ mod tests {
         let slices: Vec<&[u8]> = queries.iter().map(|q| q.as_slice()).collect();
         let result = lookup.streaming_search(&slices);
         for (query, ranks) in slices.iter().zip(result.iter()) {
-            let expected: Vec<Option<usize>> = query.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect();
+            let expected: Vec<Option<(usize, crate::Orientation)>> = query.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| (interval.start, crate::Orientation::Forward))).collect();
             assert_eq!(*ranks, expected);
         }
         // The graph is still usable next to the lookup index

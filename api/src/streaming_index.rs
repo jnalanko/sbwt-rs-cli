@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::Orientation;
 use crate::subsetseq::*;
 use crate::sbwt::*;
 use rayon::iter::IndexedParallelIterator;
@@ -556,26 +557,26 @@ const MS_BOTH_GROUP: usize = 1024;
 impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
 
     /// [MatchingStatisticsIndex::matching_statistics] of `query` with the orientation of each
-    /// interval: `(d, I, reverse)`, where `reverse` tells that `I` is the interval of the reverse
-    /// complement of the match. Without [MatchingStatisticsIndex::canonical] `reverse` is always
-    /// false. See [MatchingStatisticsIndex::matching_statistics_batched_oriented_with].
-    pub fn matching_statistics_oriented(&self, query: &[u8]) -> Vec<(usize, Range<usize>, bool)> {
+    /// interval: `(d, I, orientation)`, with [Orientation::Reverse] if `I` is the interval of the
+    /// reverse complement of the match. Without [MatchingStatisticsIndex::canonical] it is always
+    /// [Orientation::Forward]. See [MatchingStatisticsIndex::matching_statistics_batched_oriented_with].
+    pub fn matching_statistics_oriented(&self, query: &[u8]) -> Vec<(usize, Range<usize>, Orientation)> {
         let mut results = Vec::with_capacity(query.len());
-        self.matching_statistics_batched_oriented_with(&[query], |_, _, d, interval, reverse| results.push((d, interval.clone(), reverse)));
+        self.matching_statistics_batched_oriented_with(&[query], |_, _, d, interval, orientation| results.push((d, interval.clone(), orientation)));
         results
     }
 
     /// The matching statistics of every query of `queries` with the orientation of each interval,
-    /// given to `on_result(query, position, match_len, interval, reverse)`: each query's results
+    /// given to `on_result(query, position, match_len, interval, orientation)`: each query's results
     /// in the order of its positions, the queries one after another.
     ///
     /// With [MatchingStatisticsIndex::canonical] set, `match_len` at position `i` of a query `Q`
     /// is the length of the longest suffix P of `Q[..=i]` (at most k) such that P or its reverse
     /// complement is in the index: the matching statistics of the index with the reverse
-    /// complements of its k-mers added. With `reverse` false, `interval` is that of P; with
-    /// `reverse` true, that of the reverse complement of P (when both are as long, P's). Without
+    /// complements of its k-mers added. With [Orientation::Forward], `interval` is that of P; with
+    /// [Orientation::Reverse], that of the reverse complement of P (when both are as long, P's). Without
     /// [MatchingStatisticsIndex::canonical], the results of
-    /// [MatchingStatisticsIndex::matching_statistics_batched_with] with `reverse` false.
+    /// [MatchingStatisticsIndex::matching_statistics_batched_with] with [Orientation::Forward].
     ///
     /// In both orientations, `Q` and its reverse complement `R` are searched with the batched
     /// search, 1024 queries and their reverse complements at a time. P = `Q[i + 1 - l..=i]` has its
@@ -584,7 +585,7 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
     /// starts at `s` or before it (such starts never decrease, so one pass finds them), and its
     /// interval is that of the match at `e` contracted to the shorter length.
     #[allow(non_snake_case)]
-    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, bool)) {
+    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, Orientation)) {
         if !self.canonical {
             let mut results: Vec<Vec<(usize, Range<usize>)>> = queries.iter().map(|q| Vec::with_capacity(q.len())).collect();
             // Through the batched search, then in query order
@@ -593,7 +594,7 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
                 self.batched_core(group, |r, _, d, interval| results[base + r].push((d, interval.clone())));
                 for r in 0..group.len() {
                     for (i, (d, interval)) in std::mem::take(&mut results[base + r]).into_iter().enumerate() {
-                        on_result(base + r, i, d, &interval, false);
+                        on_result(base + r, i, d, &interval, Orientation::Forward);
                     }
                 }
             }
@@ -634,9 +635,9 @@ impl<E: ExtendRight, C: ContractLeft> MatchingStatisticsIndex<'_, E, C> {
                         // Contracted only here: the contraction scans the LCS array over the
                         // interval of the shorter match, which is large for a short one
                         let rc_interval = if l == rc[e].0 { rc[e].1.clone() } else { self.support.contract_left(rc[e].1.clone(), l) };
-                        on_result(base + r, i, l, &rc_interval, true);
+                        on_result(base + r, i, l, &rc_interval, Orientation::Reverse);
                     } else {
-                        on_result(base + r, i, *d, interval, false);
+                        on_result(base + r, i, *d, interval, Orientation::Forward);
                     }
                 }
             }
@@ -845,8 +846,8 @@ mod tests {
 
     // Matching statistics in both orientations (a one-orientation index, canonical) have the
     // lengths of the full index (with the reverse complements), with every method; each interval
-    // is that of the match, or with reverse set that of its reverse complement, in the
-    // one-orientation index, and reverse is set only when the reverse complement gives a longer
+    // is that of the match, or with Reverse that of its reverse complement, in the
+    // one-orientation index, and Reverse is given only when the reverse complement gives a longer
     // match. Both orientations on a full index change nothing.
     #[test]
     #[allow(non_snake_case)]
@@ -897,9 +898,9 @@ mod tests {
                 let oriented = index.matching_statistics_oriented(q);
                 assert_eq!(oriented.iter().map(|x| x.0).collect::<Vec<_>>(), expected_lengths, "k = {}, query {}", k, r);
                 let forward_ms = forward.matching_statistics(q);
-                for (i, (d, I, reverse)) in oriented.iter().enumerate() {
+                for (i, (d, I, orientation)) in oriented.iter().enumerate() {
                     let p = &q[i + 1 - d..=i];
-                    if *reverse {
+                    if *orientation == Orientation::Reverse {
                         assert!(*d > forward_ms[i].0, "k = {}, query {}, position {}: reverse only when longer", k, r, i);
                         assert_eq!(*I, interval_of(&rc(p)), "k = {}, query {}, position {}: interval of the reverse complement", k, r, i);
                     } else {

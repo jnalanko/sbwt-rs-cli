@@ -665,7 +665,7 @@ fn log_orientations(index: &SbwtIndexVariant, both_orientations: Option<bool>) {
     }
 }
 
-fn report_lookup_results<W: Write>(out: &mut W, colex_ranks: &[Option<usize>], membership_only: bool){
+fn report_lookup_results<W: Write>(out: &mut W, colex_ranks: &[Option<(usize, sbwt::Orientation)>], membership_only: bool){
     // Reporting
     if membership_only {
         let mut out_buf = Vec::<u8>::with_capacity(colex_ranks.len() + 1); // +1 for newline at the end
@@ -684,7 +684,7 @@ fn report_lookup_results<W: Write>(out: &mut W, colex_ranks: &[Option<usize>], m
             if i > 0 {
                 out.write_all(b" ").unwrap();
             }
-            let ascii_len = if let Some(r) = r {
+            let ascii_len = if let Some((r, _)) = r {
                 usize_to_ascii(*r, &mut number_ascii_buffer)
             } else {
                 number_ascii_buffer[0] = b'-';

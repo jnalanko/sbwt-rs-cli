@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use crate::Orientation;
 use crate::kmer_lookup_index::{table_index, Sufgroups};
 use crate::sbwt::SbwtIndex;
 use crate::subsetseq::SubsetSeq;
@@ -78,7 +79,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// The matching statistics of every query of `queries` with the orientation of each interval,
     /// the same as [crate::MatchingStatisticsIndex::matching_statistics_batched_oriented_with]
     /// with the LCS array: each query's results in the order of its positions, the queries one
-    /// after another; without [MatchingStatisticsBvIndex::canonical], `reverse` is always false.
+    /// after another; without [MatchingStatisticsBvIndex::canonical], it is always [Orientation::Forward].
     ///
     /// With [MatchingStatisticsBvIndex::canonical], a query Q and its reverse complement R are
     /// searched, 32 of each at a time. The reverse complement of a match ending at position `i` of
@@ -88,7 +89,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
     /// last start the search was at end at the end of R; those are searched on their own, only
     /// where they are longer than the forward match. As with the LCS array, the longer of the two
     /// is reported, the forward one if they are as long.
-    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, bool)) {
+    pub fn matching_statistics_batched_oriented_with(&self, queries: &[&[u8]], mut on_result: impl FnMut(usize, usize, usize, &Range<usize>, Orientation)) {
         if !self.canonical {
             // The batched search, MS_BV_SLOTS queries at a time, each group's results in query order
             for (b, group) in queries.chunks(MS_BV_SLOTS).enumerate() {
@@ -97,7 +98,7 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
                 self.batched_core::<false>(group, |q, _, d, interval| results[q].push((d, interval.clone())), |_, _, _, _| {});
                 for (q, result) in results.iter().enumerate() {
                     for (i, (d, interval)) in result.iter().enumerate() {
-                        on_result(base + q, i, *d, interval, false);
+                        on_result(base + q, i, *d, interval, Orientation::Forward);
                     }
                 }
             }
@@ -131,9 +132,9 @@ impl<'a, SS: SubsetSeq> MatchingStatisticsBvIndex<'a, SS> {
                         None => (0, interval),
                     };
                     if l > *d {
-                        on_result(base + r, i, l, rc_interval, true);
+                        on_result(base + r, i, l, rc_interval, Orientation::Reverse);
                     } else {
-                        on_result(base + r, i, *d, interval, false);
+                        on_result(base + r, i, *d, interval, Orientation::Forward);
                     }
                 }
             }
@@ -454,8 +455,8 @@ mod tests {
                 });
                 assert_eq!(got, expected, "{}, {} queries, callback", what, n_queries);
                 let mut oriented: Vec<Vec<(usize, Range<usize>)>> = vec![vec![]; n_queries];
-                index.matching_statistics_batched_oriented_with(&qs, |r, i, d, I, reverse| {
-                    assert!(!reverse);
+                index.matching_statistics_batched_oriented_with(&qs, |r, i, d, I, orientation| {
+                    assert_eq!(orientation, Orientation::Forward);
                     assert_eq!(i, oriented[r].len());
                     oriented[r].push((d, I.clone()));
                 });
@@ -479,12 +480,12 @@ mod tests {
     // orientations, through every entry point.
     fn check_both_orientations<SS: SubsetSeq>(with_lcs: &MatchingStatisticsIndex<SbwtIndex<SS>, crate::LcsArray>, index: &MatchingStatisticsBvIndex<SS>, qs: &[&[u8]], what: &str) {
         assert!(with_lcs.canonical && index.canonical);
-        let mut expected: Vec<Vec<(usize, Range<usize>, bool)>> = vec![vec![]; qs.len()];
-        with_lcs.matching_statistics_batched_oriented_with(qs, |r, _, d, I, reverse| expected[r].push((d, I.clone(), reverse)));
-        let mut got: Vec<Vec<(usize, Range<usize>, bool)>> = vec![vec![]; qs.len()];
-        index.matching_statistics_batched_oriented_with(qs, |r, i, d, I, reverse| {
+        let mut expected: Vec<Vec<(usize, Range<usize>, Orientation)>> = vec![vec![]; qs.len()];
+        with_lcs.matching_statistics_batched_oriented_with(qs, |r, _, d, I, orientation| expected[r].push((d, I.clone(), orientation)));
+        let mut got: Vec<Vec<(usize, Range<usize>, Orientation)>> = vec![vec![]; qs.len()];
+        index.matching_statistics_batched_oriented_with(qs, |r, i, d, I, orientation| {
             assert_eq!(i, got[r].len(), "{}: positions of query {} in order", what, r);
-            got[r].push((d, I.clone(), reverse));
+            got[r].push((d, I.clone(), orientation));
         });
         assert_eq!(got, expected, "{}, both orientations, oriented", what);
         let plain: Vec<Vec<(usize, Range<usize>)>> = expected.iter().map(|e| e.iter().map(|(d, I, _)| (*d, I.clone())).collect()).collect();
@@ -520,7 +521,7 @@ mod tests {
             check_both_orientations(&with_lcs, &index, &qs, &format!("one-orientation index, k = {}", k));
             // Some reverse complements win
             let mut reversed = 0;
-            index.matching_statistics_batched_oriented_with(&qs, |_, _, _, _, reverse| reversed += reverse as usize);
+            index.matching_statistics_batched_oriented_with(&qs, |_, _, _, _, orientation| reversed += (orientation == Orientation::Reverse) as usize);
             assert!(reversed > 0, "k = {}", k);
         }
     }

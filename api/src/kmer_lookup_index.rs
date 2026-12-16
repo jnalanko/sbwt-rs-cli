@@ -5,6 +5,7 @@ use std::ops::Range;
 use crate::sbwt::SbwtIndex;
 use crate::subsetseq::SubsetSeq;
 use crate::util::ACGT_TO_0123;
+use crate::Orientation;
 
 /// Looks up the k-mers of a batch of reads in an SBWT, using its (k-1)-suffix group marks
 /// ([Sufgroups]) instead of an LCS array. The batching and prefetching are done inside
@@ -49,25 +50,30 @@ impl<'a, SS: SubsetSeq> KmerLookupIndex<'a, SS> {
     /// If [canonical](KmerLookupIndex::canonical) is set, a k-mer is looked up in both
     /// orientations, and the colex rank is that of the orientation found (if both are in the index,
     /// either of them).
-    pub fn streaming_search(&self, queries: &[&[u8]]) -> Vec<Vec<Option<usize>>> {
+    ///
+    /// The result of a k-mer found is its colex rank and the orientation found: with
+    /// [Orientation::Forward], the colex rank is that of the k-mer as it is in the read; with
+    /// [Orientation::Reverse], that of its reverse complement. Without
+    /// [canonical](KmerLookupIndex::canonical), the orientation is always [Orientation::Forward].
+    pub fn streaming_search(&self, queries: &[&[u8]]) -> Vec<Vec<Option<(usize, Orientation)>>> {
         // 32 reads in flight, their searches from scratch 16 at a time
         const SLOTS: usize = 32;
         const WAVE: usize = 16;
         let k = self.k;
-        let mut result: Vec<Vec<Option<usize>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
+        let mut result: Vec<Vec<Option<(usize, Orientation)>>> = queries.iter().map(|q| vec![None; (q.len() + 1).saturating_sub(k)]).collect();
         if self.canonical {
             let rcs: Vec<Vec<u8>> = queries.iter().map(|q| {
                 let mut rc = q.to_vec();
                 crate::util::reverse_complement_in_place(&mut rc);
                 rc
             }).collect();
-            both_orientations_kmers_queued::<SS, &[u8], SLOTS, WAVE>(self.sbwt, self.sufgroups, queries, &rcs, |r, s, x| {
-                result[r][s] = Some(x);
+            both_orientations_kmers_queued::<SS, &[u8], SLOTS, WAVE>(self.sbwt, self.sufgroups, queries, &rcs, |r, s, x, orientation| {
+                result[r][s] = Some((x, orientation));
             });
             return result;
         }
         restart_kmers_queued_fskip::<SS, &[u8], SLOTS, WAVE>(self.sbwt, self.sufgroups, queries, |r, s, x| {
-            result[r][s] = Some(x);
+            result[r][s] = Some((x, Orientation::Forward));
         });
         result
     }
@@ -814,7 +820,7 @@ struct RunsSlot<'a> {
 }
 
 // The reads in flight of both_orientations_kmers_queued and their transitions.
-struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> {
+struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize, Orientation), const SLOTS: usize> {
     sbwt: &'s SbwtIndex<SS>,
     k: usize,
     p: usize,
@@ -829,7 +835,7 @@ struct RunsQueue<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, u
     on_kmer: F,
 }
 
-impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const SLOTS: usize> RunsQueue<'a, 's, SS, R, F, SLOTS> {
+impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize, Orientation), const SLOTS: usize> RunsQueue<'a, 's, SS, R, F, SLOTS> {
     // The next character of the continuing run of slot q (its current window is `cur`).
     #[inline]
     fn cont_char(&self, q: usize) -> usize {
@@ -949,7 +955,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
             // The reverse run from e = last down to f, starting from the probe that found e.
             (s.phase, s.e, s.stop) = (RunsPhase::ReverseMiddle, s.last, s.f);
             let (r, e, x, f) = (s.r, s.last, s.last_x, s.f);
-            (self.on_kmer)(r, e, x);
+            (self.on_kmer)(r, e, x, Orientation::Reverse);
             if e == f {
                 self.after_reverse_middle(q);
             } else {
@@ -1003,7 +1009,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
             return;
         }
         let (r, rs, rx, w) = (s.r, s.run_s, s.run_s_x, s.bf_w);
-        (self.on_kmer)(r, rs, rx);
+        (self.on_kmer)(r, rs, rx, Orientation::Forward);
         if rs + 1 < w {
             let s = &mut self.slots[q];
             (s.phase, s.cur) = (RunsPhase::SkipCont, rs + 1);
@@ -1011,7 +1017,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
         } else {
             if rs < w {
                 let x = self.slots[q].bf_x;
-                (self.on_kmer)(r, w, x);
+                (self.on_kmer)(r, w, x, Orientation::Forward);
             }
             self.skip_after_run(q);
         }
@@ -1053,7 +1059,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
             RunsPhase::Forward => match res {
                 Ok(x) => {
                     let (r, cur) = (s.r, s.cur);
-                    (self.on_kmer)(r, cur, x);
+                    (self.on_kmer)(r, cur, x, Orientation::Forward);
                     let s = &mut self.slots[q];
                     if cur + 1 == s.hi {
                         self.next_range(q);
@@ -1078,7 +1084,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
                 match res {
                     Ok(x) => {
                         let (r, cur, stop) = (s.r, s.cur, s.stop);
-                        (self.on_kmer)(r, cur, x);
+                        (self.on_kmer)(r, cur, x, Orientation::Reverse);
                         if cur == stop {
                             if end { self.next_range(q) } else { self.after_reverse_middle(q) }
                         } else {
@@ -1181,10 +1187,10 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
                 let (r, cur, w) = (s.r, s.cur, s.bf_w);
                 match res {
                     Ok(x) => {
-                        (self.on_kmer)(r, cur, x);
+                        (self.on_kmer)(r, cur, x, Orientation::Forward);
                         if cur + 1 == w {
                             let bx = self.slots[q].bf_x;
-                            (self.on_kmer)(r, w, bx);
+                            (self.on_kmer)(r, w, bx, Orientation::Forward);
                             self.skip_after_run(q);
                         } else {
                             self.slots[q].cur = cur + 1;
@@ -1197,7 +1203,7 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
                             s.pending.push((cur + 1, w - 1));
                         }
                         let bx = s.bf_x;
-                        (self.on_kmer)(r, w, bx);
+                        (self.on_kmer)(r, w, bx, Orientation::Forward);
                         self.skip_after_run(q);
                     }
                 }
@@ -1209,9 +1215,10 @@ impl<'a, 's, SS: SubsetSeq, R: AsRef<[u8]>, F: FnMut(usize, usize, usize), const
 // The k-mers of reads looked up in both orientations, for an index that may have a k-mer in one
 // orientation only (a one-orientation index). `rcs[r]` must be the reverse complement of
 // `reads[r]`; window `i` of a read (its k-mer starting at `i`) is window `m - 1 - i` of its reverse
-// complement, where `m` is the number of windows. Calls `on_kmer(r, i, x)` exactly once for every
+// complement, where `m` is the number of windows. Calls `on_kmer(r, i, x, orientation)` exactly once for every
 // window `i` of read `r` whose k-mer or its reverse complement is in the index, with `x` the colex
 // rank of the one found (windows not in order). The method of the RECOMB prototype ("runs").
+// `orientation` is Reverse if `x` is the colex rank of the reverse complement of the k-mer.
 //
 // On a one-orientation index a read alternates between runs of windows found forward and runs
 // found reverse-complemented, and the runs are long (the reorientation joins consecutive unitigs).
@@ -1256,7 +1263,7 @@ fn both_orientations_kmers_queued<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS
     marks: &Sufgroups,
     reads: &'a [R],
     rcs: &'a [Vec<u8>],
-    on_kmer: impl FnMut(usize, usize, usize),
+    on_kmer: impl FnMut(usize, usize, usize, Orientation),
 ) {
     assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     assert_eq!(reads.len(), rcs.len());
@@ -1386,7 +1393,7 @@ struct ScratchQueue<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> {
     // sequence, read like the forward read (seq_win), instead of complementing every character
     // on the fly. One buffer per slot, reused from read to read.
     rc_bufs: [Vec<u8>; SLOTS],
-    result: Vec<Vec<Option<usize>>>,
+    result: Vec<Vec<Option<(usize, Orientation)>>>, // Colex rank and the orientation found
     next_read: usize,
     active: u64,
     waiting: u64,
@@ -1473,7 +1480,7 @@ impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> ScratchQueue<'a, SS,
         let k = self.k;
         match (phase, res) {
             (ScratchPhase::Forward, Ok(x)) => {
-                self.result[r][w] = Some(x);
+                self.result[r][w] = Some((x, Orientation::Forward));
                 if w == 0 {
                     self.start_rc(q);
                 } else {
@@ -1492,7 +1499,7 @@ impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> ScratchQueue<'a, SS,
                 }
             }
             (ScratchPhase::Rc, Ok(x)) => {
-                self.result[r][w] = Some(x);
+                self.result[r][w] = Some((x, Orientation::Reverse));
                 self.rc_from(q, w + 1);
             }
             // The first l characters of the reverse complement of window w are in no k-mer, so
@@ -1515,6 +1522,7 @@ impl<'a, SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: usize> ScratchQueue<'a, SS,
 // direction, from the first window to the last: there a failure after l characters shows the
 // reverse complements of windows w..=w + k - l absent, to the right of w. A window found forward is
 // not searched in the other orientation, so the forward rank is reported if both are in the index.
+// Each rank is given with the orientation found, Reverse if it is that of the reverse complement.
 //
 // Many reads at once: up to SLOTS reads are in flight, each with one search waiting, its prefix
 // lookup table entry prefetched when it was queued. The searches go out WAVE at a time as
@@ -1528,12 +1536,12 @@ pub(crate) fn lookup_kmers_queued<SS: SubsetSeq, R: AsRef<[u8]>, const SLOTS: us
     sbwt: &SbwtIndex<SS>,
     reads: &[R],
     both_orientations: bool,
-) -> Vec<Vec<Option<usize>>> {
+) -> Vec<Vec<Option<(usize, Orientation)>>> {
     assert!(WAVE <= SLOTS && SLOTS <= 64, "requires WAVE <= SLOTS <= 64");
     let (n, k) = (sbwt.n_sets(), sbwt.k());
     let table = sbwt.get_lookup_table();
     let p = if table.prefix_length <= k { table.prefix_length } else { 0 };
-    let result: Vec<Vec<Option<usize>>> = reads.iter().map(|r| vec![None; (r.as_ref().len() + 1).saturating_sub(k)]).collect();
+    let result: Vec<Vec<Option<(usize, Orientation)>>> = reads.iter().map(|r| vec![None; (r.as_ref().len() + 1).saturating_sub(k)]).collect();
     let mut queue = ScratchQueue::<SS, R, SLOTS> {
         sbwt, reads, k, p, both_orientations,
         slots: [ScratchSlot{r: 0, m: 0, phase: ScratchPhase::Forward, w: 0, table_idx: None}; SLOTS],
@@ -1697,8 +1705,8 @@ mod tests {
             let result = KmerLookupIndex::new(sbwt, sufgroups, false).streaming_search(queries);
             assert_eq!(result.len(), queries.len());
             for (read, ranks) in queries.iter().zip(result.iter()) {
-                let expected: Vec<Option<usize>> = if read.len() < k { vec![] } else {
-                    read.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect()
+                let expected: Vec<Option<(usize, Orientation)>> = if read.len() < k { vec![] } else {
+                    read.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| (interval.start, Orientation::Forward))).collect()
                 };
                 assert_eq!(*ranks, expected, "{}, k = {}, read {}", name, k, String::from_utf8_lossy(read));
             }
@@ -1763,7 +1771,7 @@ mod tests {
             let (sbwt, _, sufgroups) = crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, k).add_rev_comp(true).run_with_sufgroups();
             let result = KmerLookupIndex::new(&sbwt, &sufgroups, false).streaming_search(&queries);
             for (read, ranks) in queries.iter().zip(result.iter()) {
-                let expected: Vec<Option<usize>> = read.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| interval.start)).collect();
+                let expected: Vec<Option<(usize, Orientation)>> = read.windows(k).map(|kmer| sbwt.search(kmer).map(|interval| (interval.start, Orientation::Forward))).collect();
                 assert_eq!(*ranks, expected, "k = {}, read {}", k, String::from_utf8_lossy(read));
             }
         }
@@ -1775,7 +1783,7 @@ mod tests {
 
     // streaming_search in both orientations (KmerLookupIndex::new with both_orientations):
     // exactly the windows whose k-mer or its reverse complement is in the index, with the colex
-    // rank of one of them. Reads are mosaics of pieces of the indexed sequences in either
+    // rank of one of them and its orientation. Reads are mosaics of pieces of the indexed sequences in either
     // orientation (orientation switches inside a read, reverse runs in the middle and at the end),
     // with substitutions, random pieces and an N; indexes with one orientation, with reverse
     // complements, and with some sequences in both orientations; several index types, k, and
@@ -1831,7 +1839,7 @@ mod tests {
                     let (f, b) = (sbwt.search(kmer).map(|I| I.start), sbwt.search(&rc).map(|I| I.start));
                     match rank {
                         None => assert!(f.is_none() && b.is_none(), "{}, k = {}, window {} of {}", name, k, w, String::from_utf8_lossy(read)),
-                        Some(x) => assert!(f == Some(*x) || b == Some(*x), "{}, k = {}, window {} of {}", name, k, w, String::from_utf8_lossy(read)),
+                        Some((x, orientation)) => assert!(if *orientation == Orientation::Reverse { b } else { f } == Some(*x), "{}, k = {}, window {} of {}", name, k, w, String::from_utf8_lossy(read)),
                     }
                 }
             }
@@ -1913,12 +1921,12 @@ mod tests {
                 let result = sbwt.lookup_kmers(queries, both);
                 assert_eq!(result.len(), queries.len());
                 for (read, ranks) in queries.iter().zip(result.iter()) {
-                    let expected: Vec<Option<usize>> = if read.len() < k { vec![] } else {
+                    let expected: Vec<Option<(usize, Orientation)>> = if read.len() < k { vec![] } else {
                         read.windows(k).map(|kmer| {
                             let mut rc = kmer.to_vec();
                             crate::util::reverse_complement_in_place(&mut rc);
-                            let f = sbwt.search(kmer).map(|I| I.start);
-                            if both { f.or_else(|| sbwt.search(&rc).map(|I| I.start)) } else { f }
+                            let f = sbwt.search(kmer).map(|I| (I.start, Orientation::Forward));
+                            if both { f.or_else(|| sbwt.search(&rc).map(|I| (I.start, Orientation::Reverse))) } else { f }
                         }).collect()
                     };
                     assert_eq!(*ranks, expected, "{}, k = {}, both = {}, read {}", name, k, both, String::from_utf8_lossy(read));

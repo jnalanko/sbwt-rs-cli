@@ -114,9 +114,9 @@ pub fn select_one_orientation<SS: SubsetSeq + Sync, S: SeqStream, W: Write>(
                 let rc_ranks = lookup.streaming_search(&rc);
                 fw_ranks.into_iter().zip(rc_ranks).map(|(f, r)| {
                     let n = f.len();
-                    let f: Vec<usize> = f.into_iter().map(|x| x.expect("a k-mer of a unitig is not in the index")).collect();
+                    let f: Vec<usize> = f.into_iter().map(|x| x.expect("a k-mer of a unitig is not in the index").0).collect();
                     // The reverse complement of the k-mer starting at i is the k-mer of rc starting at n - 1 - i
-                    let r: Vec<Option<usize>> = (0..n).map(|i| r[n - 1 - i]).collect();
+                    let r: Vec<Option<usize>> = (0..n).map(|i| r[n - 1 - i].map(|(colex, _)| colex)).collect();
                     (f, r)
                 }).collect::<Vec<_>>()
             }).collect()

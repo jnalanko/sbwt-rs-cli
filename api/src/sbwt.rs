@@ -623,7 +623,11 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
     /// prefetched: give it many reads. A search that fails also decides the k-mers that contain
     /// the part of the k-mer searched so far, so that k-mers not in the index cost about one search
     /// per k - l + 1 of them, where l is the length at which a search fails.
-    pub fn lookup_kmers(&self, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<usize>>> {
+    ///
+    /// The result of a k-mer found is its colex rank and the orientation found:
+    /// [Reverse](crate::Orientation::Reverse) if the colex rank is that of the reverse complement
+    /// of the k-mer (always [Forward](crate::Orientation::Forward) without `both_orientations`).
+    pub fn lookup_kmers(&self, queries: &[&[u8]], both_orientations: bool) -> Vec<Vec<Option<(usize, crate::Orientation)>>> {
         crate::kmer_lookup_index::lookup_kmers_queued::<SS, &[u8], 32, 16>(self, queries, both_orientations)
     }
 
@@ -706,7 +710,9 @@ impl<SS: SubsetSeq> SbwtIndex<SS> {
                     interval.start
                 })).collect()
             }).collect(),
-            None => self.lookup_kmers(queries, false),
+            None => self.lookup_kmers(queries, false).into_iter().map(|read| {
+                read.into_iter().map(|found| found.map(|(colex, _)| colex)).collect()
+            }).collect(),
         }
     }
 
@@ -2280,7 +2286,7 @@ mod tests {
                     assert_eq!(sbwt.lookup_ranges(&slices, k_prime, None), expected, "scratch k {} k' {} rc {}", k, k_prime, rc);
                     assert_eq!(sbwt.lookup_ranges(&slices, k_prime, Some(&lcs)), expected, "LCS k {} k' {} rc {}", k, k_prime, rc);
                 }
-                let ranks = sbwt.lookup_kmers(&slices, false);
+                let ranks: Vec<Vec<Option<usize>>> = sbwt.lookup_kmers(&slices, false).into_iter().map(|r| r.into_iter().map(|x| x.map(|(colex, _)| colex)).collect()).collect();
                 assert_eq!(sbwt.lookup_ranks(&slices, None), ranks);
                 assert_eq!(sbwt.lookup_ranks(&slices, Some(&lcs)), ranks);
             }
