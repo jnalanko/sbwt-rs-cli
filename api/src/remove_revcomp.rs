@@ -216,11 +216,11 @@ impl<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static
 }
 
 // The unitigs of `dbg` in FASTA (each sequence on one line, the header ">u"), in the order in which
-// Dbg::iter_unitigs_with_callback finds them. As Dbg::parallel_export_unitigs, but every thread
-// builds the text of its unitigs into its own buffer, and takes the lock of `out` only to write a
-// full buffer (EXPORT_BUFFER bytes): Dbg::parallel_export_unitigs builds the text of each unitig
-// while holding the lock, which reads its first k-mer with k inverse LF steps (selects), so that
-// the export runs on one thread at a time.
+// Dbg::iter_unitigs_with_callback finds them. Like Dbg::parallel_export_unitigs, every thread builds
+// the text of its unitigs into its own buffer and takes the lock of `out` only to write it out.
+// The differences: the buffers are larger (EXPORT_BUFFER bytes instead of 10 kB), and the FASTA
+// text is built outside the lock too, as every header is the same, while
+// Dbg::parallel_export_unitigs numbers the headers and writes them line by line under the lock.
 fn export_unitigs<SS: SubsetSeq + Send + Sync, W: Write + Send>(dbg: &Dbg<SS>, out: &mut W, n_threads: usize) {
     use std::sync::Mutex;
     const EXPORT_BUFFER: usize = 1 << 20;
