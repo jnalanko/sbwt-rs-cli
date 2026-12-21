@@ -65,17 +65,17 @@ impl_packed!(u128);
 /// last (k-1)-mer of v is the first (k-1)-mer of w. The out-neighbours of a node are visited in
 /// increasing order, which is the order of unitig_flipper. The border (k-1)-mers are packed into
 /// u64 for k <= 33 and into u128 for k <= 65 (twice the memory of the sort); for larger k it falls
-/// back to unitig_flipper itself.
-pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize) -> Vec<Orientation> {
+/// back to unitig_flipper itself, which is single-threaded.
+pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize, n_threads: usize) -> Vec<Orientation> {
     assert!(k >= 2, "k must be at least 2");
     match k - 1 {
-        0..=32 => orient::<u64, SS>(input, k),
-        33..=64 => orient::<u128, SS>(input, k),
+        0..=32 => orient::<u64, SS>(input, k, n_threads),
+        33..=64 => orient::<u128, SS>(input, k, n_threads),
         _ => unitig_flipper::optimize_unitig_orientation(crate::UnitigFlipperSeqStreamWrapper { inner: input }, k),
     }
 }
 
-fn orient<K: Packed, SS: crate::SeqStream>(mut input: SS, k: usize) -> Vec<Orientation> {
+fn orient<K: Packed, SS: crate::SeqStream>(mut input: SS, k: usize, n_threads: usize) -> Vec<Orientation> {
     let l = k - 1;
     log::info!("Reading the border (k-1)-mers");
     let mut borders = Vec::<(K, K)>::new(); // (first, last) (k-1)-mer of each sequence, packed
@@ -84,27 +84,30 @@ fn orient<K: Packed, SS: crate::SeqStream>(mut input: SS, k: usize) -> Vec<Orien
         borders.push((K::pack(&seq[..l]), K::pack(&seq[seq.len() - l..])));
     }
     let n = borders.len();
-    let start = |v: usize| if v < n { borders[v].0 } else { borders[v - n].1.rc(l) };
-    let end = |v: usize| if v < n { borders[v].1 } else { borders[v - n].0.rc(l) };
+    let (first_out, targets) = crate::util::big_stack_rayon_thread_pool(n_threads).install(|| {
+        let start = |v: usize| if v < n { borders[v].0 } else { borders[v - n].1.rc(l) };
+        let end = |v: usize| if v < n { borders[v].1 } else { borders[v - n].0.rc(l) };
 
-    log::info!("Sorting the {} nodes by their first (k-1)-mer", 2 * n);
-    let mut by_start: Vec<(K, u64)> = (0..2 * n).into_par_iter().map(|v| (start(v), v as u64)).collect();
-    by_start.par_sort_unstable();
+        log::info!("Sorting the {} nodes by their first (k-1)-mer", 2 * n);
+        let mut by_start: Vec<(K, u64)> = (0..2 * n).into_par_iter().map(|v| (start(v), v as u64)).collect();
+        by_start.par_sort_unstable();
 
-    // The out-neighbours of v are the nodes w with start(w) = end(v): a range of by_start, which
-    // starts at first_out[v] and ends at the target marked LAST.
-    log::info!("Building the edges");
-    let first_out: Vec<u64> = (0..2 * n).into_par_iter().map(|v| {
-        let key = end(v);
-        let i = by_start.partition_point(|&(s, _)| s < key);
-        if i < by_start.len() && by_start[i].0 == key { i as u64 } else { NONE }
-    }).collect();
-    drop(borders);
-    let targets: Vec<u64> = (0..2 * n).into_par_iter().map(|j| {
-        let last = j + 1 == by_start.len() || by_start[j + 1].0 != by_start[j].0;
-        by_start[j].1 | if last { LAST } else { 0 }
-    }).collect();
-    drop(by_start);
+        // The out-neighbours of v are the nodes w with start(w) = end(v): a range of by_start, which
+        // starts at first_out[v] and ends at the target marked LAST.
+        log::info!("Building the edges");
+        let first_out: Vec<u64> = (0..2 * n).into_par_iter().map(|v| {
+            let key = end(v);
+            let i = by_start.partition_point(|&(s, _)| s < key);
+            if i < by_start.len() && by_start[i].0 == key { i as u64 } else { NONE }
+        }).collect();
+        drop(borders);
+        let targets: Vec<u64> = (0..2 * n).into_par_iter().map(|j| {
+            let last = j + 1 == by_start.len() || by_start[j + 1].0 != by_start[j].0;
+            by_start[j].1 | if last { LAST } else { 0 }
+        }).collect();
+        drop(by_start);
+        (first_out, targets)
+    });
 
     log::info!("Choosing the orientations");
     let mut orientations = vec![Orientation::Forward; n];
@@ -156,7 +159,7 @@ mod tests {
     }
 
     fn new(seqs: &[Vec<u8>], k: usize) -> Vec<Orientation> {
-        optimize_unitig_orientation(crate::VecSeqStream::new(seqs), k)
+        optimize_unitig_orientation(crate::VecSeqStream::new(seqs), k, 3)
     }
 
     #[test]

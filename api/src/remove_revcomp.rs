@@ -188,7 +188,7 @@ impl<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static
         // 3. The orientations, and the new index from the kept sequences in those orientations
         let t = std::time::Instant::now();
         log::info!("Choosing the orientations of the kept sequences");
-        let orientations = crate::optimize_unitig_orientation(FastXReader::new(&kept_path.0).unwrap(), k);
+        let orientations = crate::optimize_unitig_orientation(FastXReader::new(&kept_path.0).unwrap(), k, n_threads);
         let n_reversed = orientations.iter().filter(|o| **o == crate::Orientation::Reverse).count();
         let t_reorient = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();

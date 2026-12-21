@@ -1057,7 +1057,7 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
     let merged_length = interleaving.s1.len();
     let (log_prefix, result_name, verb) = second.log_names(difference);
 
-    let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+    let thread_pool = crate::util::big_stack_rayon_thread_pool(n_threads); // needed_dummies sorts in it
 
     // The number of result positions (without the root for the difference) and of dummies among them
     let (result_length, n_dummies) = thread_pool.install(|| compute_result_counts(&interleaving, difference));

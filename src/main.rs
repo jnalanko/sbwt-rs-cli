@@ -317,9 +317,10 @@ fn build_command(matches: &clap::ArgMatches){
     let one_orientation = matches.get_flag("one-orientation");
     let reader: Box<dyn crate::SeqStream + Send> = if one_orientation {
         let k = *matches.get_one::<usize>("k").unwrap();
+        let n_threads = *matches.get_one::<usize>("threads").unwrap();
         log::info!("Choosing the orientations of the input sequences");
         let start_time = std::time::Instant::now();
-        let orientations = sbwt::optimize_unitig_orientation(open_reader(), k);
+        let orientations = sbwt::optimize_unitig_orientation(open_reader(), k, n_threads);
         log::info!("Orientations chosen in {:.2} seconds", start_time.elapsed().as_secs_f64());
         Box::new(sbwt::SeqStreamWithOrientations::new(open_reader(), orientations))
     } else {

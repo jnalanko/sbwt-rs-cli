@@ -72,7 +72,7 @@ pub fn get_sorted_dummies<const B: usize>(
     sigma: usize, k: usize, n_threads: usize
 ) -> Vec<(LongKmer<B>, u8)> {
 
-    let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+    let thread_pool = crate::util::big_stack_rayon_thread_pool(n_threads);
     thread_pool.install(||{
 
         let char_ranges: Vec<Range<usize>> = (0..sigma).map(|c|{

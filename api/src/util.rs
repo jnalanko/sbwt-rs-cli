@@ -219,6 +219,14 @@ pub(crate) fn to_usize_words(bits: BitVec) -> bitvec::vec::BitVec {
     result
 }
 
+
+// Rayon parallel sort has an issue: it can run into stack overflows with huge
+// parallel sorts. This function returns a pool with a larger stack size, that has
+// thus far survived all our biggest sorts.
+pub(crate) fn big_stack_rayon_thread_pool(n_threads: usize) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new().num_threads(n_threads).stack_size(1 << 23).build().unwrap()
+}
+
 // This function runs in parallel, so a rayon thread pool must be initialized.
 pub(crate) fn parallel_bitvec_concat(bitvecs: Vec<BitVec>) -> BitVec {
     if bitvecs.len() == 1 {

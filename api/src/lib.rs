@@ -321,7 +321,7 @@ impl crate::SeqStream for JSeqIOSeqStreamWrapper {
 /// let mut seqs: Vec<Vec<u8>> = vec![b"ACGTA".to_vec(), b"TAAGAT".to_vec(), b"CAGTC".to_vec()];
 /// let mut stream = sbwt::VecSeqStream::new(&seqs);
 /// let k = 4;
-/// let orientations = sbwt::optimize_unitig_orientation(stream, k);
+/// let orientations = sbwt::optimize_unitig_orientation(stream, k, 2); // 2 threads
 /// for (i, &ori) in orientations.iter().enumerate(){
 ///     if ori == sbwt::Orientation::Reverse {
 ///         sbwt::reverse_complement_in_place(&mut seqs[i]);
@@ -334,6 +334,6 @@ impl crate::SeqStream for JSeqIOSeqStreamWrapper {
 /// keeps the sequences and their reverse complements in memory and needs several hundred bytes
 /// per sequence; this needs about 70 (sequences of ACGT only; k - 1 > 64 falls back to
 /// `unitig_flipper`).
-pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize) -> Vec<Orientation> {
-    reorient::optimize_unitig_orientation(input, k)
+pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize, n_threads: usize) -> Vec<Orientation> {
+    reorient::optimize_unitig_orientation(input, k, n_threads)
 }

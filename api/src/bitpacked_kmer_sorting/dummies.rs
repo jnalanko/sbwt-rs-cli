@@ -238,7 +238,7 @@ pub fn get_sorted_dummies<const B: usize>(
     required_dummies.push((LongKmer::<B>::from_ascii(b"").unwrap(), 0));
 
     log::info!("Sorting and deduplicating dummies");
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
+    let pool = crate::util::big_stack_rayon_thread_pool(n_threads);
     pool.install(|| {
         required_dummies.par_sort_unstable();
     });
