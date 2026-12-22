@@ -7,6 +7,7 @@ use rayon::iter::IntoParallelIterator;
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::IndexedParallelIterator;
 use rayon::iter::ParallelIterator;
+use rayon::slice::ParallelSliceMut;
 use crate::compact_int_vector::CompactIntVector;
 use crate::subsetseq::*;
 use crate::sbwt::*;
@@ -113,6 +114,22 @@ trait ReadOnlyIntVector {
     fn get(&self, i: usize) -> usize;
     fn len(&self) -> usize;
     fn dollar_symbol() -> usize;
+
+    /// For every i in `start..min(start + 64, self.len())` whose bit i - start in `marks` is zero, sets
+    /// that bit if elements i-1 and i are different. Element 0 is different from the one before it.
+    fn mark_changes(&self, start: usize, marks: &mut u64) {
+        let end = min(start + 64, self.len());
+        if start == 0 && end > 0 {
+            *marks |= 1;
+        }
+        let mut unmarked = !*marks & (u64::MAX >> (64 - (end - start)));
+        while unmarked != 0 {
+            let offset = unmarked.trailing_zeros() as usize;
+            let i = start + offset;
+            *marks |= ((self.get(i - 1) != self.get(i)) as u64) << offset;
+            unmarked &= unmarked - 1;
+        }
+    }
 }
 
 impl ReadOnlyIntVector for Vec<u8> {
@@ -126,6 +143,23 @@ impl ReadOnlyIntVector for Vec<u8> {
 
     fn dollar_symbol() -> usize {
         b'$' as usize
+    }
+
+    fn mark_changes(&self, start: usize, marks: &mut u64) {
+        if start == 0 || start + 64 > self.len() {
+            for i in start..min(start + 64, self.len()) {
+                *marks |= ((i == 0 || self[i - 1] != self[i]) as u64) << (i - start);
+            }
+            return;
+        }
+        // 8 symbols at a time. The symbols are ASCII, so the highest bit of every byte is zero.
+        let (previous, current) = (&self[start - 1..start + 63], &self[start..start + 64]);
+        for (i, (p, c)) in previous.chunks_exact(8).zip(current.chunks_exact(8)).enumerate() {
+            let diff = u64::from_le_bytes(p.try_into().unwrap()) ^ u64::from_le_bytes(c.try_into().unwrap());
+            let nonzero_bytes = ((diff + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080) >> 7;
+            // Gather the lowest bits of the 8 bytes into one byte
+            *marks |= (nonzero_bytes.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+        }
     }
 }
 
@@ -196,6 +230,12 @@ impl MergeInterleaving {
         // order and they partition the SBWTs, so it's enough to just store their
         // sizes in order. The sizes are stored in concatenated unary representations.
         // Empty ranges are allowed.
+        //
+        // A pair of ranges of which one is empty is settled: its nodes are all from the same SBWT, so
+        // their order is known. Settled pairs are not refined further, and consecutive settled pairs
+        // from the same SBWT are merged into one, similarly to the irrelevant blocks of the Gap algorithm
+        // of Egidi and Manzini (https://doi.org/10.1016/j.tcs.2019.11.001). The boundaries of the
+        // (k-1)-suffix groups inside the settled pairs come from the starts of the groups of the inputs.
 
         let thread_pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().unwrap();
         thread_pool.install(||{
@@ -206,6 +246,10 @@ impl MergeInterleaving {
             let mut s2 = bitvec![u64, Lsb0; 0; index2.n_sets()];
             s1.push(true);
             s2.push(true);
+
+            // Mark the nodes that differ from the previous node in the columns seen so far
+            let mut group_starts1 = vec![0_u64; index1.n_sets().div_ceil(64)];
+            let mut group_starts2 = vec![0_u64; index2.n_sets().div_ceil(64)];
 
             let (mut chars1, mut chars2, mut temp_char_buf_1, mut temp_char_buf_2 ) = if optimize_peak_ram {
                 (Compact(index1.build_last_column_compact()), 
@@ -236,10 +280,20 @@ impl MergeInterleaving {
                 log::debug!("Refining segmentation");
                 let new_arrays = match (&chars1, &chars2) {
                     (ByteAlphabet(c1), ByteAlphabet(c2)) => {
-                        refine_segmentation(s1, s2, c1, c2, pieces, round == k-1)
+                        if round != k-1 {
+                            mark_group_starts(c1, &mut group_starts1);
+                            mark_group_starts(c2, &mut group_starts2);
+                        }
+                        let group_starts = if round == k-1 { Some((&group_starts1[..], &group_starts2[..])) } else { None };
+                        refine_segmentation(s1, s2, c1, c2, pieces, group_starts)
                     },
                     (Compact(c1), Compact(c2)) => {
-                        refine_segmentation(s1, s2, c1, c2, pieces, round == k-1)
+                        if round != k-1 {
+                            mark_group_starts(c1, &mut group_starts1);
+                            mark_group_starts(c2, &mut group_starts2);
+                        }
+                        let group_starts = if round == k-1 { Some((&group_starts1[..], &group_starts2[..])) } else { None };
+                        refine_segmentation(s1, s2, c1, c2, pieces, group_starts)
                     },
                     _ => panic!("Programmer messed up")
                 };
@@ -271,6 +325,8 @@ impl MergeInterleaving {
                 }
             }
 
+            drop(group_starts1);
+            drop(group_starts2);
             drop(temp_char_buf_1);
             drop(temp_char_buf_2);
 
@@ -497,6 +553,19 @@ pub(super) fn count_result_nodes_per_piece(
     }).collect()
 }
 
+// Marks the positions where the symbol is different from the previous one, in addition to those that
+// are marked already.
+fn mark_group_starts<V: ReadOnlyIntVector + Send + Sync>(chars: &V, marks: &mut [u64]) {
+    const WORDS_PER_TASK: usize = 1 << 12;
+    marks.par_chunks_mut(WORDS_PER_TASK).enumerate().for_each(|(task, words)| {
+        for (i, word) in words.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                chars.mark_changes((task * WORDS_PER_TASK + i) * 64, word);
+            }
+        }
+    });
+}
+
 // Reads concatenated unary codes from a range of a bit vector
 struct UnaryReader<'a> {
     words: &'a [u64],
@@ -581,6 +650,16 @@ impl BitWriter {
         }
     }
 
+    fn push_range(&mut self, words: &[u64], range: Range<usize>) {
+        let mut i = range.start;
+        while i < range.end {
+            let offset = i % 64;
+            let n = min(64 - offset, range.end - i);
+            self.push_bits((words[i / 64] >> offset) & (u64::MAX >> (64 - n)), n);
+            i += n;
+        }
+    }
+
     fn finish(mut self) -> BitVec {
         let len = self.words.len() * 64 + self.n_bits;
         if self.n_bits > 0 {
@@ -614,6 +693,43 @@ fn run_length_in_sorted_seq<V: ReadOnlyIntVector + Send + Sync>(seq: &V, range: 
     }
 }
 
+// Writes the segmentation. Consecutive settled segments from the same SBWT become one segment.
+struct SegmentWriter {
+    out1: BitWriter,
+    out2: BitWriter,
+    // The last settled segment, not written yet. At least one of the two is zero.
+    settled1: usize,
+    settled2: usize,
+}
+
+impl SegmentWriter {
+    #[inline(always)]
+    fn push(&mut self, len1: usize, len2: usize) {
+        if len2 == 0 && self.settled2 == 0 {
+            self.settled1 += len1;
+        } else if len1 == 0 && self.settled1 == 0 {
+            self.settled2 += len2;
+        } else {
+            self.flush();
+            if len1 == 0 || len2 == 0 {
+                (self.settled1, self.settled2) = (len1, len2);
+            } else {
+                self.out1.push_unary(len1);
+                self.out2.push_unary(len2);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        if self.settled1 + self.settled2 > 0 {
+            self.out1.push_unary(self.settled1);
+            self.out2.push_unary(self.settled2);
+            (self.settled1, self.settled2) = (0, 0);
+        }
+    }
+}
+
 // Calls f(r1, r2) for the runs of equal symbols of a segment, in the order of the symbols, where
 // r1 and r2 are the lengths of the run in the two SBWTs.
 #[inline(always)]
@@ -637,39 +753,43 @@ fn for_each_run<V: ReadOnlyIntVector + Send + Sync>(chars1: &V, chars2: &V, rang
 fn refine_piece<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: &BitVec, chars1: &V, chars2: &V, mut c1_i: usize, mut c2_i: usize, s1_range: Range<usize>, s2_range: Range<usize>) -> (BitVec, BitVec) {
     let mut in1 = UnaryReader::new(s1, s1_range.start);
     let mut in2 = UnaryReader::new(s2, s2_range.start);
-    let mut out1 = BitWriter::with_capacity(s1_range.len());
-    let mut out2 = BitWriter::with_capacity(s2_range.len());
-    let mut push = |len1: usize, len2: usize| {
-        out1.push_unary(len1);
-        out2.push_unary(len2);
+    let mut out = SegmentWriter {
+        out1: BitWriter::with_capacity(s1_range.len()),
+        out2: BitWriter::with_capacity(s2_range.len()),
+        settled1: 0,
+        settled2: 0,
     };
 
     while in1.pos < s1_range.end {
         let (len1, len2) = (in1.next(), in2.next());
-        if len1 == 1 && len2 == 1 {
+        if len1 == 0 || len2 == 0 {
+            out.push(len1, len2);
+        } else if len1 == 1 && len2 == 1 {
             // The most common case in the later rounds: a node of both SBWTs, or two that differ
             match chars1.get(c1_i).cmp(&chars2.get(c2_i)) {
-                Ordering::Equal => push(1, 1),
-                Ordering::Less => { push(1, 0); push(0, 1) },
-                Ordering::Greater => { push(0, 1); push(1, 0) },
+                Ordering::Equal => out.push(1, 1),
+                Ordering::Less => { out.push(1, 0); out.push(0, 1) },
+                Ordering::Greater => { out.push(0, 1); out.push(1, 0) },
             }
         } else {
-            for_each_run(chars1, chars2, c1_i..c1_i + len1, c2_i..c2_i + len2, |r1, r2| push(r1, r2));
+            for_each_run(chars1, chars2, c1_i..c1_i + len1, c2_i..c2_i + len2, |r1, r2| out.push(r1, r2));
         }
         c1_i += len1;
         c2_i += len2;
     }
+    out.flush();
 
     assert_eq!(in1.pos, s1_range.end);
     assert_eq!(in2.pos, s2_range.end);
 
-    (out1.finish(), out2.finish())
+    (out.out1.finish(), out.out2.finish())
 }
 
 // The worker for the last round: returns for every node of the merged SBWT whether it is in the first
 // SBWT, whether it is in the second, and whether it is the first of its (k-1)-suffix group.
+// group_starts1 and group_starts2 mark the first nodes of the (k-1)-suffix groups of the inputs.
 #[allow(clippy::too_many_arguments)]
-fn refine_piece_last_round<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: &BitVec, chars1: &V, chars2: &V, mut c1_i: usize, mut c2_i: usize, s1_range: Range<usize>, s2_range: Range<usize>) -> (BitVec, BitVec, BitVec) {
+fn refine_piece_last_round<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: &BitVec, chars1: &V, chars2: &V, mut c1_i: usize, mut c2_i: usize, s1_range: Range<usize>, s2_range: Range<usize>, group_starts1: &[u64], group_starts2: &[u64]) -> (BitVec, BitVec, BitVec) {
     let mut in1 = UnaryReader::new(s1, s1_range.start);
     let mut in2 = UnaryReader::new(s2, s2_range.start);
     let est_cap = s1_range.len();
@@ -679,14 +799,22 @@ fn refine_piece_last_round<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: 
 
     while in1.pos < s1_range.end {
         let (len1, len2) = (in1.next(), in2.next());
-        // The segment is one (k-1)-suffix group, and r1 and r2 are at most 1
-        let mut is_leader = true;
-        for_each_run(chars1, chars2, c1_i..c1_i + len1, c2_i..c2_i + len2, |r1, r2| {
-            out1.push_bits((r1 > 0) as u64, 1);
-            out2.push_bits((r2 > 0) as u64, 1);
-            leader_bits.push_bits(is_leader as u64, 1);
-            is_leader = false;
-        });
+        if len1 == 0 || len2 == 0 {
+            // Settled: the nodes are all from one SBWT, and so are the groups they are in
+            out1.push_run(len1 > 0, len1 + len2);
+            out2.push_run(len2 > 0, len1 + len2);
+            leader_bits.push_range(group_starts1, c1_i..c1_i + len1);
+            leader_bits.push_range(group_starts2, c2_i..c2_i + len2);
+        } else {
+            // The segment is one (k-1)-suffix group, and r1 and r2 are at most 1
+            let mut is_leader = true;
+            for_each_run(chars1, chars2, c1_i..c1_i + len1, c2_i..c2_i + len2, |r1, r2| {
+                out1.push_bits((r1 > 0) as u64, 1);
+                out2.push_bits((r2 > 0) as u64, 1);
+                leader_bits.push_bits(is_leader as u64, 1);
+                is_leader = false;
+            });
+        }
         c1_i += len1;
         c2_i += len2;
     }
@@ -705,18 +833,24 @@ fn refine_piece_last_round<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: 
 // only 0 and 1 encoded in unary ("1" and "01"). Instead we write just the bits 0 and 1.
 // On the last round the function also returns the leader bit vector, which marks
 // the smallest k-mer in each group of k-mers with the same suffix of length (k-1).
+// The last round needs group_starts: the starts of the (k-1)-suffix groups of the two inputs.
 // This function runs in parallel, so a rayon thread pool must be initialized.
-fn refine_segmentation<V: ReadOnlyIntVector + Send + Sync>(s1: BitVec, s2: BitVec, chars1: &V, chars2: &V, input_pieces: Vec<(usize, usize, Range<usize>, Range<usize>)>, last_round: bool) -> (BitVec, BitVec, Option<BitVec>) {
+fn refine_segmentation<V: ReadOnlyIntVector + Send + Sync>(s1: BitVec, s2: BitVec, chars1: &V, chars2: &V, input_pieces: Vec<(usize, usize, Range<usize>, Range<usize>)>, group_starts: Option<(&[u64], &[u64])>) -> (BitVec, BitVec, Option<BitVec>) {
     let output_pieces: Vec<(BitVec, BitVec, Option<BitVec>)> = input_pieces.par_iter().map(|piece| {
         let (c1_i, c2_1, s1_range, s2_range) = piece;
-        if last_round {
-            let (a, b, leaders) = refine_piece_last_round(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone());
-            (a, b, Some(leaders))
-        } else {
-            let (a, b) = refine_piece(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone());
-            (a, b, None)
+        match group_starts {
+            Some((starts1, starts2)) => {
+                let (a, b, leaders) = refine_piece_last_round(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone(), starts1, starts2);
+                (a, b, Some(leaders))
+            },
+            None => {
+                let (a, b) = refine_piece(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone());
+                (a, b, None)
+            }
         }
     }).collect();
+
+    let last_round = group_starts.is_some();
 
     // Free memory
     drop(s1);
@@ -854,20 +988,26 @@ mod tests {
     #[test]
     fn bit_writer_and_unary_reader() {
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(1);
+        let source: Vec<u64> = (0..10).map(|_| rng.next_u64()).collect();
         let mut writer = BitWriter::with_capacity(0);
         let mut expected = BitVec::new();
         for _ in 0..3000 {
             let n = [0, 1, 5, 63, 64, 65, 128, 300][rng.next_u32() as usize % 8];
-            match rng.next_u32() % 2 {
+            match rng.next_u32() % 3 {
                 0 => {
                     let bit = rng.next_u32() % 2 == 0;
                     writer.push_run(bit, n);
                     expected.resize(expected.len() + n, bit);
                 },
-                _ => {
+                1 => {
                     writer.push_unary(n);
                     expected.resize(expected.len() + n, false);
                     expected.push(true);
+                },
+                _ => {
+                    let start = rng.next_u32() as usize % 340;
+                    writer.push_range(&source, start..start + n);
+                    expected.extend_from_bitslice(&BitSlice::from_slice(&source)[start..start + n]);
                 }
             }
         }
@@ -883,6 +1023,32 @@ mod tests {
             assert_eq!(reader.next(), one - start);
             start = one + 1;
             assert_eq!(reader.pos, start);
+        }
+    }
+
+    #[test]
+    fn group_start_marks() {
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(2);
+        for len in [1, 63, 64, 65, 128, 1000] {
+            let mut expected = BitVec::repeat(false, len);
+            expected.set(0, true);
+            let mut marks_bytes = vec![0_u64; len.div_ceil(64)];
+            let mut marks_compact = marks_bytes.clone();
+            for _ in 0..3 {
+                let symbols: Vec<usize> = (0..len).map(|_| (rng.next_u32() % 8).saturating_sub(3) as usize).collect();
+                let bytes: Vec<u8> = symbols.iter().map(|&c| b"$ACGT"[c]).collect();
+                let mut compact = CompactIntVector::<3>::new(len);
+                for (i, &c) in symbols.iter().enumerate() {
+                    compact.set(i, c);
+                    if i > 0 && symbols[i - 1] != c {
+                        expected.set(i, true);
+                    }
+                }
+                mark_group_starts(&bytes, &mut marks_bytes);
+                mark_group_starts(&compact, &mut marks_compact);
+                assert_eq!(marks_bytes, expected.as_raw_slice());
+                assert_eq!(marks_compact, expected.as_raw_slice());
+            }
         }
     }
 
