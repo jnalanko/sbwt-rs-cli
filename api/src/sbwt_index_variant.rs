@@ -48,12 +48,14 @@ fn read_string(input: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
 }
 
 // Reads the header of a file written by SbwtIndexVariant::serialize: the type identifier and
-// the property. The input is then at the index.
+// the property. The input is then at the index. A file without the magic bytes is read as a
+// file of the legacy format (see the module `legacy_format`).
 fn read_header(input: &mut impl std::io::Read) -> Result<(Vec<u8>, RevCompProperty), Box<dyn std::error::Error>> {
     let mut magic = [0_u8; 4];
     input.read_exact(&mut magic)?;
     if &magic != SERIALIZATION_MAGIC {
-        return Err("Not an SBWT index file (missing magic bytes), or a file of an old format".into());
+        // LEGACY SUPPORT: the file predates the magic bytes.
+        return legacy_format::read_header_after_first_4_bytes(magic, input);
     }
     let mut version = [0_u8; 4];
     input.read_exact(&mut version)?;
@@ -64,6 +66,52 @@ fn read_header(input: &mut impl std::io::Read) -> Result<(Vec<u8>, RevCompProper
     let type_id = read_string(input)?;
     let rev_comp = parse_rev_comp_string(&read_string(input)?)?;
     Ok((type_id, rev_comp))
+}
+
+/// LEGACY SUPPORT ONLY: reading the header of index files written before
+/// [SERIALIZATION_MAGIC] and [SERIALIZATION_VERSION] existed. Nothing in this crate writes this format any more.
+///
+/// The legacy header is the u64 LE length of the type identifier and the identifier. The
+/// identifier is the type name (`SubsetMatrix`, ...), with the suffix of the [RevCompProperty]:
+/// [legacy_format::REV_COMP_CLOSED_SUFFIX], [legacy_format::REV_COMP_DISJOINT_SUFFIX], or none for
+/// [RevCompProperty::Unknown]. The index follows, as in the current format.
+pub mod legacy_format {
+    use crate::RevCompProperty;
+
+    /// LEGACY: the suffix of the type identifier of a [RevCompProperty::Closed] index.
+    pub const REV_COMP_CLOSED_SUFFIX: &[u8] = b"/rc-closed";
+
+    /// LEGACY: the suffix of the type identifier of a [RevCompProperty::Disjoint] index.
+    pub const REV_COMP_DISJOINT_SUFFIX: &[u8] = b"/rc-disjoint";
+
+    // LEGACY: the rest of a legacy header whose first 4 bytes, `first`, the caller has already
+    // read (looking for the magic bytes): those are the low half of the u64 LE length of the type
+    // identifier. The legacy lengths are small (< 64), so they never equal the magic bytes.
+    // Returns the type identifier without the suffix, and the property.
+    pub(super) fn read_header_after_first_4_bytes(first: [u8; 4], input: &mut impl std::io::Read) -> Result<(Vec<u8>, RevCompProperty), Box<dyn std::error::Error>> {
+        let mut len = [0_u8; 8];
+        len[..4].copy_from_slice(&first);
+        input.read_exact(&mut len[4..])?;
+        let len = u64::from_le_bytes(len);
+        if len > 1024 {
+            return Err("Not an SBWT index file (no magic bytes and no legacy type identifier)".into());
+        }
+        let mut type_id = vec![0_u8; len as usize];
+        input.read_exact(&mut type_id)?;
+        let (base, rev_comp) = split_rev_comp(&type_id);
+        Ok((base.to_vec(), rev_comp))
+    }
+
+    // LEGACY: the type identifier without the suffix of the property, and the property.
+    fn split_rev_comp(type_id: &[u8]) -> (&[u8], RevCompProperty) {
+        if let Some(base) = type_id.strip_suffix(REV_COMP_CLOSED_SUFFIX) {
+            (base, RevCompProperty::Closed)
+        } else if let Some(base) = type_id.strip_suffix(REV_COMP_DISJOINT_SUFFIX) {
+            (base, RevCompProperty::Disjoint)
+        } else {
+            (type_id, RevCompProperty::Unknown)
+        }
+    }
 }
 
 /// An enum listing SbwtIndex types built on different subset rank implementations provided in this crate.
@@ -532,6 +580,28 @@ mod tests {
                 let optimized = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
                 assert_eq!(optimized.rev_comp, property);
                 match (&variant.index, &loaded.index) {
+                    (SbwtIndexType::SubsetMatrix(a), SbwtIndexType::SubsetMatrix(b)) => assert_eq!(a, b),
+                    (SbwtIndexType::SubsetCorrectionSets(a), SbwtIndexType::SubsetCorrectionSets(b)) => assert_eq!(a, b),
+                    (SbwtIndexType::SubsetInterleavedMatrix(a), SbwtIndexType::SubsetInterleavedMatrix(b)) => assert_eq!(a, b),
+                    _ => panic!("loaded a different index type"),
+                }
+
+                // LEGACY SUPPORT: the same index in the legacy format (the type name with the
+                // suffix of the property, then the index) loads with the same property.
+                let mut legacy_type_id = type_name.to_vec();
+                legacy_type_id.extend_from_slice(match property {
+                    RevCompProperty::Unknown => b"",
+                    RevCompProperty::Closed => legacy_format::REV_COMP_CLOSED_SUFFIX,
+                    RevCompProperty::Disjoint => legacy_format::REV_COMP_DISJOINT_SUFFIX,
+                });
+                let mut legacy_file = vec![];
+                legacy_file.extend_from_slice(&(legacy_type_id.len() as u64).to_le_bytes());
+                legacy_file.extend_from_slice(&legacy_type_id);
+                legacy_file.extend_from_slice(&index_bytes);
+                let legacy_loaded = SbwtIndexVariant::load(&mut legacy_file.as_slice()).unwrap();
+                assert_eq!(legacy_loaded.rev_comp, property);
+                assert_eq!(SbwtIndexVariant::load_optimized(&mut legacy_file.as_slice()).unwrap().rev_comp, property);
+                match (&variant.index, &legacy_loaded.index) {
                     (SbwtIndexType::SubsetMatrix(a), SbwtIndexType::SubsetMatrix(b)) => assert_eq!(a, b),
                     (SbwtIndexType::SubsetCorrectionSets(a), SbwtIndexType::SubsetCorrectionSets(b)) => assert_eq!(a, b),
                     (SbwtIndexType::SubsetInterleavedMatrix(a), SbwtIndexType::SubsetInterleavedMatrix(b)) => assert_eq!(a, b),
