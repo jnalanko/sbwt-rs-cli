@@ -1436,7 +1436,9 @@ fn check_merge(seq1: &[u8], seq2: &[u8], k: usize, n_threads: usize) -> usize {
         }
         expected_new.sort_by_key(|d| (d.pos(), std::cmp::Reverse(d.n_dollars())));
 
-        let needed = super::dummy_chains::needed_dummies(&index1, index2.as_ref(), &s1, s2.as_ref(), &sources);
+        let colex_of: std::collections::HashMap<Vec<u8>, usize> = (0..index1.n_sets()).map(|i| (index1.access_kmer(i), i)).collect();
+        let source_colexes: Vec<usize> = sources.iter().map(|source| colex_of[source]).collect();
+        let needed = super::dummy_chains::needed_dummies(&index1, index2.as_ref(), &s1, s2.as_ref(), source_colexes, "[test]");
         assert_eq!(needed.new_nodes(), expected_new, "{case}");
         // Sorted by position, each node once, with the edges of all sources through it
         assert!(needed.existing_nodes().windows(2).all(|w| w[0].pos() < w[1].pos()), "{case}: existing nodes not sorted, or twice");
@@ -1450,7 +1452,9 @@ fn check_merge(seq1: &[u8], seq2: &[u8], k: usize, n_threads: usize) -> usize {
         use rand_chacha::rand_core::{RngCore, SeedableRng};
         let (mut n_new, mut n_existing) = (0, 0);
         let mut count = |(new, existing): (usize, usize)| { n_new += new; n_existing += existing; };
-        for k in [3, 5, 8, 11] {
+        // Around the values of k where a packed source gets one more word, and more words than fit
+        // in an array
+        for k in [3, 5, 8, 11, 31, 32, 33, 64, 140] {
             for seed in 0..4_u64 {
                 let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(100 * k as u64 + seed);
                 let genome = crate::util::gen_random_dna_string(200, 500 + 10 * k as u64 + seed);

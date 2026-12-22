@@ -135,28 +135,112 @@ impl NeededDummies {
     }
 }
 
-/// The dummy nodes that the dummy chains of `sources` (nodes of index1 in ascii, with `$` for the
-/// dummy characters) consist of, with the edges of all sources through them, in the merge plan whose
-/// positions of index1 are `s1` and of index2 are `s2`. Without index2, `s1` is all positions. The
-/// root is always needed: the difference gets it only as a needed node. Runs in the current rayon
+/// The characters of a source without its dollars, 2 bits per character from the highest bit of the
+/// first word on, then a set bit that marks the end, and zeros. `W` holds the words: an array, or a
+/// boxed slice for large k.
+///
+/// The end mark is there because a source that is a dummy node has fewer than k characters, and A
+/// is 00, the same as the zeros after the end. For example, CA is 01 00 1 and then zeros.
+struct PackedSource<W>(W);
+
+impl<W: AsRef<[u64]>> PackedSource<W> {
+    /// Packs `chars`, given as 0, 1, 2, 3 for A, C, G, T. `words` is a buffer with the number of words
+    /// of a source, which `to_words` copies into a `W`.
+    fn pack(chars: impl Iterator<Item = u8>, words: &mut [u64], to_words: impl Fn(&[u64]) -> W) -> Self {
+        words.fill(0);
+        let mut len = 0;
+        for c in chars {
+            // 32 characters per word, the first one in the two highest bits
+            words[len / 32] |= (c as u64) << (62 - 2 * (len % 32));
+            len += 1;
+        }
+        // The end mark, in the higher bit of the two where the next character would be
+        words[len / 32] |= 1 << (63 - 2 * (len % 32));
+        Self(to_words(words))
+    }
+
+    /// The number of characters, without the dollars.
+    fn len(&self) -> usize {
+        let words = self.0.as_ref();
+        // The end mark is the last set bit. The bits before it are the characters, 2 bits each.
+        let last = words.iter().rposition(|&w| w != 0).unwrap(); // Some because of the end mark
+        32 * last + (63 - words[last].trailing_zeros() as usize) / 2
+    }
+
+    /// The i-th character, as 0, 1, 2, 3 for A, C, G, T.
+    fn char(&self, i: usize) -> usize {
+        (self.0.as_ref()[i / 32] >> (62 - 2 * (i % 32))) as usize & 3
+    }
+}
+
+/// The dummy nodes that the dummy chains of the nodes `source_colexes` of index1 consist of, with
+/// the edges of all sources through them, in the merge plan whose positions of index1 are `s1` and
+/// of index2 are `s2`. Without index2, `s1` is all positions. The root is always needed: the
+/// difference gets it only as a needed node. Index1 needs select support. Runs in the current rayon
 /// thread pool.
 ///
 /// The existing nodes are listed, not marked in bit vectors over the merge plan: a source needs at
 /// most k of them, and there are few sources (a few thousand in a filter of 300 million k-mers),
 /// while bit vectors would take 5 bits per position of the merge plan (one for the node, and one
 /// per character for its edges), whatever the data.
-pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index2: Option<&SbwtIndex<SS>>, s1: &BitVec, s2: Option<&BitVec>, sources: &[Vec<u8>]) -> NeededDummies {
+pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index2: Option<&SbwtIndex<SS>>, s1: &BitVec, s2: Option<&BitVec>, source_colexes: Vec<usize>, log_prefix: &str) -> NeededDummies {
+    // The words of a source as an array of N words
+    fn array<const N: usize>(words: &[u64]) -> [u64; N] { words.try_into().unwrap() }
+
+    let n_words = index1.k() / 32 + 1; // 2k bits and the end mark
+    // An array is stored in the list of sources itself, 8 bytes per source for k up to 31. Its length
+    // has to be known at compile time, so there is one case per length, and for larger k the words of
+    // each source are allocated separately.
+    match n_words {
+        1 => needed_dummies_packed(index1, index2, s1, s2, source_colexes, n_words, array::<1>, log_prefix),
+        2 => needed_dummies_packed(index1, index2, s1, s2, source_colexes, n_words, array::<2>, log_prefix),
+        3 => needed_dummies_packed(index1, index2, s1, s2, source_colexes, n_words, array::<3>, log_prefix),
+        4 => needed_dummies_packed(index1, index2, s1, s2, source_colexes, n_words, array::<4>, log_prefix),
+        _ => needed_dummies_packed(index1, index2, s1, s2, source_colexes, n_words, |words: &[u64]| Box::<[u64]>::from(words), log_prefix),
+    }
+}
+
+/// Reads the source at `colex` in index1 via an inverse-LF walk, which ends at the root: after k
+/// characters, or before the dollars of a source that is a dummy node. `reversed` is a buffer.
+fn read_source<SS: SubsetSeq, W: AsRef<[u64]>>(index1: &SbwtIndex<SS>, colex: usize, reversed: &mut Vec<u8>, words: &mut [u64], to_words: impl Fn(&[u64]) -> W) -> PackedSource<W> {
+    reversed.clear();
+    let mut pos = colex;
+    while reversed.len() < index1.k() {
+        let Some(c) = index1.inlabel(pos) else { break };
+        reversed.push(ACGT_TO_0123[c as usize]);
+        pos = index1.inverse_lf_step(pos).unwrap(); // Some because the node has an in-label
+    }
+    assert!(!reversed.is_empty(), "the root is not a source");
+    PackedSource::pack(reversed.iter().rev().copied(), words, to_words)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn needed_dummies_packed<SS: SubsetSeq + Sync, W: AsRef<[u64]> + Send + Sync>(
+    index1: &SbwtIndex<SS>,
+    index2: Option<&SbwtIndex<SS>>,
+    s1: &BitVec,
+    s2: Option<&BitVec>,
+    source_colexes: Vec<usize>,
+    n_words: usize,
+    to_words: impl Fn(&[u64]) -> W + Sync,
+    log_prefix: &str,
+) -> NeededDummies {
     let k = index1.k();
     assert!(k <= NeededDummy::MAX_DOLLARS, "the repair of dummy chains supports k up to {}", NeededDummy::MAX_DOLLARS);
     assert!(s1.len() < 1 << NeededDummy::POS_BITS, "too many nodes for the repair of dummy chains");
+
+    log::info!("{} Dummy repair: reconstructing {} source k-mer(s) via inverse-LF (parallel)", log_prefix, source_colexes.len());
+    let sources: Vec<PackedSource<W>> = source_colexes.par_iter()
+        .map_init(|| (Vec::with_capacity(k), vec![0; n_words]), |(reversed, words), &colex| read_source(index1, colex, reversed, words, &to_words))
+        .collect();
+    drop(source_colexes);
+
+    log::info!("{} Dummy repair: finding the dummy chains of the sources in the merge plan", log_prefix);
     let select1 = Select::new(s1);
     let select2 = s2.map(Select::new);
 
     let mut nodes: Vec<NeededDummy> = sources.par_iter().flat_map_iter(|source| {
-        assert_eq!(source.len(), k);
-        // The characters after the dollars of a dummy source
-        let chars: Vec<usize> = source.iter().skip_while(|&&c| c == b'$').map(|&c| ACGT_TO_0123[c as usize] as usize).collect();
-        assert!(!chars.is_empty(), "the root is not a source");
+        let chars: Vec<usize> = (0..source.len()).map(|i| source.char(i)).collect();
         let mut chain = Vec::<NeededDummy>::new();
         // The root, with the edge to the first dummy node of the chain
         chain.push(NeededDummy::existing_node(0, 1 << chars[0]));
@@ -195,6 +279,7 @@ pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index
         chain
     }).collect();
 
+    drop(sources);
     nodes.push(NeededDummy::existing_node(0, 0)); // The root is always needed
     NeededDummies::from_nodes(nodes)
 }

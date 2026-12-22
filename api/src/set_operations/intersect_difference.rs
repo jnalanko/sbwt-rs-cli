@@ -230,34 +230,6 @@ fn collect_result_source_nodes(
     result
 }
 
-/// Reconstructs k-mers from s1 colex positions via inverse-LF walks.
-/// Each k-mer is independent, so the work is distributed across Rayon threads.
-/// `index1` must already have select built before this function is called.
-fn reconstruct_source_kmers<SS: SubsetSeq + Send + Sync>(
-    index1: &SbwtIndex<SS>,
-    source_colexes: &[usize],
-    k: usize,
-) -> Vec<Vec<u8>> {
-    source_colexes.par_iter().map(|&s1_colex| {
-        let mut buf = Vec::with_capacity(k);
-        let mut pos = s1_colex;
-        for _ in 0..k {
-            match index1.inlabel(pos) {
-                Some(c) => {
-                    buf.push(c);
-                    let char_idx  = index1.char_idx(c);
-                    let c_start   = index1.lf_step(0, char_idx);
-                    let rank_in_c = pos - c_start;
-                    pos = index1.sbwt.select(char_idx as u8, rank_in_c).unwrap();
-                }
-                None => { buf.push(b'$'); }
-            }
-        }
-        buf.reverse();
-        buf
-    }).collect()
-}
-
 /// Marks the dead-end dummies and, unconditionally, every ancestor on their dummy chains,
 /// walking up to the root via inverse-LF in `index1`. The predecessor of a dummy is always
 /// itself a dummy, so the walk never leaves the dummy subgraph; chains that merge stop at
@@ -650,26 +622,19 @@ fn rows_with_dummy_repair<SS: SubsetSeq + Send + Sync + Clone>(
     source_colexes: Vec<usize>,
     redundant_s1: Option<&BitVec>,
     sigma: usize,
-    k: usize,
     difference: bool,
     record_result_nodes: bool,
     n_threads: usize,
     thread_pool: &rayon::ThreadPool,
 ) -> (Vec<BitVec>, Option<(ThreeWayInterleaving, BitVec)>) {
     let (log_prefix, result_name, _) = second.log_names(difference);
-    log::info!("{} Dummy repair: reconstructing {} source k-mer(s) via inverse-LF (parallel)", log_prefix, source_colexes.len());
-    let source_kmers = thread_pool.install(|| reconstruct_source_kmers(&index1, &source_colexes, k));
-    drop(source_colexes);
-
-    log::info!("{} Dummy repair: finding the dummy chains of the sources in the merge plan", log_prefix);
     // The root is needed also without sources (when only dead chains are removed): the difference
     // needs it, because the root is in both inputs, so it is in the difference only through s3.
     let dummies = match &second {
-        SecondInput::Index(index2) => thread_pool.install(|| needed_dummies(&index1, Some(index2), &merge_plan.s1, Some(&merge_plan.s2), &source_kmers)),
+        SecondInput::Index(index2) => thread_pool.install(|| needed_dummies(&index1, Some(index2), &merge_plan.s1, Some(&merge_plan.s2), source_colexes, log_prefix)),
         // The positions of the merge plan are the nodes of index1
-        SecondInput::Keep(_) => thread_pool.install(|| needed_dummies(&index1, None, &merge_plan.s1, None, &source_kmers)),
+        SecondInput::Keep(_) => thread_pool.install(|| needed_dummies(&index1, None, &merge_plan.s1, None, source_colexes, log_prefix)),
     };
-    drop(source_kmers);
     // The memory of the dummy repair, the peak of filter, in the log: what it consists of
     let bytes = |bits: &BitVec| bits.capacity() / 8;
     let dummies_bytes = dummies.size_in_bytes();
@@ -1142,7 +1107,7 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
         drop(has_incoming); // A bit per node of index1, not needed during the repair, which is the memory peak
         rows_with_dummy_repair(
             index1, second, interleaving, source_colexes, redundant_s1.as_ref(),
-            sigma, k, difference, return_positions, n_threads, &thread_pool,
+            sigma, difference, return_positions, n_threads, &thread_pool,
         )
     };
 
