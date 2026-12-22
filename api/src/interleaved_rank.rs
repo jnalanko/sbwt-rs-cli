@@ -496,7 +496,7 @@ impl SubsetSeq for SubsetInterleavedMatrix {
 
     fn new_from_bit_vectors(vecs: Vec<bitvec::vec::BitVec<u64, Lsb0>>) -> Self {
         let len = vecs.first().map_or(0, |v| v.len());
-        let rows = vecs.iter().map(|v| InterleavedRank::new(v.as_raw_slice(), v.len())).collect();
+        let rows = vecs.into_iter().map(|v| InterleavedRank::new(v.as_raw_slice(), v.len())).collect();
         SubsetInterleavedMatrix { rows, len }
     }
 
