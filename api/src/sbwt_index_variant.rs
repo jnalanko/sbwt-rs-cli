@@ -6,32 +6,64 @@ use std::ops::Range;
 
 use crate::{KmerLookupIndex, LcsArray, MatchingStatisticsBvIndex, MatchingStatisticsIterator, Orientation, PrefixLookupTable, RevCompProperty, SbwtIndex, MatchingStatisticsIndex, SubsetCorrectionSets, SubsetMatrix, SubsetInterleavedMatrix, SubsetSeq, Sufgroups, compact_int_vector::CompactIntVector, dbg::Dbg};
 
-/// The suffix of the type identifier in the file of a [RevCompProperty::Closed] index.
-pub const REV_COMP_CLOSED_SUFFIX: &[u8] = b"/rc-closed";
+/// The four magic bytes at the start of a file written by [SbwtIndexVariant::serialize].
+pub const SERIALIZATION_MAGIC: &[u8; 4] = b"SBWV";
 
-/// The suffix of the type identifier in the file of a [RevCompProperty::Disjoint] index. A
-/// [RevCompProperty::Unknown] index has no suffix, as every file written before the property
-/// existed.
-pub const REV_COMP_DISJOINT_SUFFIX: &[u8] = b"/rc-disjoint";
+/// The format version (u32, little-endian) after [SERIALIZATION_MAGIC].
+pub const SERIALIZATION_VERSION: u32 = 1;
 
-// The suffix of the type identifier for a property.
-fn rev_comp_suffix(property: RevCompProperty) -> &'static [u8] {
+// The string of a property in the file.
+fn rev_comp_string(property: RevCompProperty) -> &'static [u8] {
     match property {
-        RevCompProperty::Unknown => b"",
-        RevCompProperty::Closed => REV_COMP_CLOSED_SUFFIX,
-        RevCompProperty::Disjoint => REV_COMP_DISJOINT_SUFFIX,
+        RevCompProperty::Unknown => b"unknown",
+        RevCompProperty::Closed => b"closed",
+        RevCompProperty::Disjoint => b"disjoint",
     }
 }
 
-// The type identifier without the suffix of the property, and the property.
-fn split_rev_comp(type_id: &[u8]) -> (&[u8], RevCompProperty) {
-    if let Some(base) = type_id.strip_suffix(REV_COMP_CLOSED_SUFFIX) {
-        (base, RevCompProperty::Closed)
-    } else if let Some(base) = type_id.strip_suffix(REV_COMP_DISJOINT_SUFFIX) {
-        (base, RevCompProperty::Disjoint)
-    } else {
-        (type_id, RevCompProperty::Unknown)
+// The property of its string in the file.
+fn parse_rev_comp_string(s: &[u8]) -> Result<RevCompProperty, Box<dyn std::error::Error>> {
+    match s {
+        b"unknown" => Ok(RevCompProperty::Unknown),
+        b"closed" => Ok(RevCompProperty::Closed),
+        b"disjoint" => Ok(RevCompProperty::Disjoint),
+        _ => Err(format!("Unknown reverse complement property in SBWT index file: \"{}\"", String::from_utf8_lossy(s)).into()),
     }
+}
+
+// Writes the u64 LE length and the bytes of `s`; returns the number of bytes written.
+fn write_string(out: &mut impl std::io::Write, s: &[u8]) -> std::io::Result<usize> {
+    out.write_all(&(s.len() as u64).to_le_bytes())?;
+    out.write_all(s)?;
+    Ok(8 + s.len())
+}
+
+// Reads a string written by write_string.
+fn read_string(input: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut len = [0_u8; 8];
+    input.read_exact(&mut len)?;
+    let mut s = vec![0_u8; u64::from_le_bytes(len) as usize];
+    input.read_exact(&mut s)?;
+    Ok(s)
+}
+
+// Reads the header of a file written by SbwtIndexVariant::serialize: the type identifier and
+// the property. The input is then at the index.
+fn read_header(input: &mut impl std::io::Read) -> Result<(Vec<u8>, RevCompProperty), Box<dyn std::error::Error>> {
+    let mut magic = [0_u8; 4];
+    input.read_exact(&mut magic)?;
+    if &magic != SERIALIZATION_MAGIC {
+        return Err("Not an SBWT index file (missing magic bytes), or a file of an old format".into());
+    }
+    let mut version = [0_u8; 4];
+    input.read_exact(&mut version)?;
+    let version = u32::from_le_bytes(version);
+    if version != SERIALIZATION_VERSION {
+        return Err(format!("Unsupported SBWT index file version {} (supported: {})", version, SERIALIZATION_VERSION).into());
+    }
+    let type_id = read_string(input)?;
+    let rev_comp = parse_rev_comp_string(&read_string(input)?)?;
+    Ok((type_id, rev_comp))
 }
 
 /// An enum listing SbwtIndex types built on different subset rank implementations provided in this crate.
@@ -189,31 +221,32 @@ impl SbwtIndexVariant {
     /// Serializes an index that is wrapped in an enum describing the used subset rank structure type.
     /// The format includes a type identifier so the correct variant can later be loaded with [SbwtIndexVariant::load].
     ///
-    /// The type identifier gets the suffix of the [RevCompProperty] of the index
-    /// ([REV_COMP_CLOSED_SUFFIX], [REV_COMP_DISJOINT_SUFFIX], none for Unknown), which
-    /// [SbwtIndexVariant::load] removes again.
+    /// The file starts with [SERIALIZATION_MAGIC], the format version [SERIALIZATION_VERSION]
+    /// (u32 LE), the type identifier and the string of the [RevCompProperty] (`unknown`,
+    /// `closed` or `disjoint`), each a u64 LE length and the bytes; the index follows.
+    /// Returns the number of bytes written, the header included.
     pub fn serialize(&self, out: &mut impl std::io::Write) -> std::io::Result<usize> {
-        let mut type_id = match &self.index {
-            SbwtIndexType::SubsetMatrix(_) => b"SubsetMatrix".to_vec(),
-            SbwtIndexType::SubsetCorrectionSets(_) => b"SubsetCorrectionSets".to_vec(),
-            SbwtIndexType::SubsetInterleavedMatrix(_) => b"SubsetInterleavedMatrix".to_vec(),
+        let type_id: &[u8] = match &self.index {
+            SbwtIndexType::SubsetMatrix(_) => b"SubsetMatrix",
+            SbwtIndexType::SubsetCorrectionSets(_) => b"SubsetCorrectionSets",
+            SbwtIndexType::SubsetInterleavedMatrix(_) => b"SubsetInterleavedMatrix",
         };
-        type_id.extend_from_slice(rev_comp_suffix(self.rev_comp));
-        out.write_all(&(type_id.len() as u64).to_le_bytes())?;
-        out.write_all(&type_id)?;
-        forward!(self, serialize(out))
+        out.write_all(SERIALIZATION_MAGIC)?;
+        out.write_all(&SERIALIZATION_VERSION.to_le_bytes())?;
+        let mut n_written = SERIALIZATION_MAGIC.len() + 4;
+        n_written += write_string(out, type_id)?;
+        n_written += write_string(out, rev_comp_string(self.rev_comp))?;
+        n_written += forward!(self, serialize(out))?;
+        Ok(n_written)
     }
 
     /// Loads an index that was stored with [SbwtIndexVariant::serialize]. This includes a type identifier
     /// to load the correct subset rank variant.
     ///
-    /// The index gets the [RevCompProperty] saved with it (Unknown for a file without one).
+    /// The index gets the [RevCompProperty] saved with it.
     pub fn load(input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
-        let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input).unwrap();
-        let mut type_id = vec![0_u8; type_id_len as usize];
-        input.read_exact(&mut type_id)?;
-        let (type_id, rev_comp) = split_rev_comp(&type_id);
-        let index = Self::load_type(type_id, input)?;
+        let (type_id, rev_comp) = read_header(input)?;
+        let index = Self::load_type(&type_id, input)?;
         Ok(Self::new(index, rev_comp))
     }
 
@@ -224,14 +257,11 @@ impl SbwtIndexVariant {
     /// select support is built: call [SbwtIndex::build_select] if it is needed. Indexes of the
     /// other types are loaded as with [SbwtIndexVariant::load]. The file is not changed.
     pub fn load_optimized(input: &mut impl std::io::Read) -> Result<Self, Box<dyn std::error::Error>> {
-        let type_id_len = byteorder::ReadBytesExt::read_u64::<byteorder::LittleEndian>(input)?;
-        let mut type_id = vec![0_u8; type_id_len as usize];
-        input.read_exact(&mut type_id)?;
-        let (type_id, rev_comp) = split_rev_comp(&type_id);
+        let (type_id, rev_comp) = read_header(input)?;
         let index = if type_id == b"SubsetMatrix" {
             SbwtIndexType::SubsetInterleavedMatrix(SbwtIndex::<SubsetInterleavedMatrix>::load_with(input, SubsetInterleavedMatrix::load_from_subset_matrix)?)
         } else {
-            Self::load_type(type_id, input)?
+            Self::load_type(&type_id, input)?
         };
         Ok(Self::new(index, rev_comp))
     }
@@ -460,9 +490,9 @@ fn lookup_kmers_with_lcs<SS: SubsetSeq>(sbwt: &SbwtIndex<SS>, lcs: &LcsArray, qu
 mod tests {
     use super::*;
 
-    // The RevCompProperty is saved in the type identifier and restored by load and load_optimized;
-    // an Unknown index is saved exactly as before; the suffix of the earlier one-orientation files
-    // is read as Disjoint.
+    // The header: the magic bytes, the version, the type identifier and the RevCompProperty as
+    // their own strings; serialize counts the header bytes. load and load_optimized restore the
+    // property.
     #[test]
     fn rev_comp_property_saved_and_loaded() {
         let seqs: Vec<Vec<u8>> = (0..4_u64).map(|i| crate::util::gen_random_dna_string(200 + 31 * i as usize, 5 + i)).collect();
@@ -478,21 +508,25 @@ mod tests {
             for property in [RevCompProperty::Unknown, RevCompProperty::Closed, RevCompProperty::Disjoint] {
                 let variant = SbwtIndexVariant::new(index_of(t), property);
                 let mut file = vec![];
-                variant.serialize(&mut file).unwrap();
-                // The type identifier: the type name, with the suffix of the property
-                let type_id_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
-                let type_id = &file[8..8 + type_id_len];
-                assert_eq!(type_id.ends_with(REV_COMP_CLOSED_SUFFIX), property == RevCompProperty::Closed);
-                assert_eq!(type_id.ends_with(REV_COMP_DISJOINT_SUFFIX), property == RevCompProperty::Disjoint);
-                if property == RevCompProperty::Unknown {
-                    // The same bytes as before the mark existed: the type name, then the index
-                    let mut expected = vec![];
-                    expected.extend_from_slice(&(type_id_len as u64).to_le_bytes());
-                    expected.extend_from_slice(type_id);
-                    forward!(&variant, serialize(&mut expected)).unwrap();
-                    assert_eq!(file, expected);
-                    assert!([&b"SubsetMatrix"[..], b"SubsetCorrectionSets", b"SubsetInterleavedMatrix"].contains(&type_id));
-                }
+                let n_written = variant.serialize(&mut file).unwrap();
+                let type_name: &[u8] = match t { 0 => b"SubsetMatrix", 1 => b"SubsetCorrectionSets", _ => b"SubsetInterleavedMatrix" };
+                let rc_name: &[u8] = match property { RevCompProperty::Unknown => b"unknown", RevCompProperty::Closed => b"closed", RevCompProperty::Disjoint => b"disjoint" };
+                // The expected file: the header, then the index
+                let mut expected = vec![];
+                expected.extend_from_slice(b"SBWV");
+                expected.extend_from_slice(&1_u32.to_le_bytes());
+                expected.extend_from_slice(&(type_name.len() as u64).to_le_bytes());
+                expected.extend_from_slice(type_name);
+                expected.extend_from_slice(&(rc_name.len() as u64).to_le_bytes());
+                expected.extend_from_slice(rc_name);
+                let header_len = expected.len();
+                let mut index_bytes = vec![];
+                let index_count = forward!(&variant, serialize(&mut index_bytes)).unwrap();
+                expected.extend_from_slice(&index_bytes);
+                assert_eq!(file, expected);
+                // The count is the header bytes and the count of the index
+                assert_eq!(n_written, header_len + index_count);
+
                 let loaded = SbwtIndexVariant::load(&mut file.as_slice()).unwrap();
                 assert_eq!(loaded.rev_comp, property);
                 let optimized = SbwtIndexVariant::load_optimized(&mut file.as_slice()).unwrap();
@@ -505,6 +539,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A file without the magic bytes, of an unknown version or with an unknown property string
+    // is refused.
+    #[test]
+    fn unknown_version_or_property_refused() {
+        let seqs: Vec<Vec<u8>> = vec![crate::util::gen_random_dna_string(200, 3)];
+        let variant = SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(crate::BitPackedKmerSortingMem::new_from_vecs(&seqs, 11).run().0), RevCompProperty::Closed);
+        let mut file = vec![];
+        variant.serialize(&mut file).unwrap();
+        let mut bad_magic = file.clone();
+        bad_magic[0] = b'X';
+        assert!(SbwtIndexVariant::load(&mut bad_magic.as_slice()).is_err());
+        let mut bad_version = file.clone();
+        bad_version[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(SbwtIndexVariant::load(&mut bad_version.as_slice()).is_err());
+        assert!(SbwtIndexVariant::load_optimized(&mut bad_version.as_slice()).is_err());
+        // The property string "closed" starts after the magic, the version and "SubsetMatrix"
+        let rc_start = 8 + 8 + b"SubsetMatrix".len() + 8;
+        let mut bad_property = file.clone();
+        bad_property[rc_start..rc_start + 6].copy_from_slice(b"closeX");
+        assert!(SbwtIndexVariant::load(&mut bad_property.as_slice()).is_err());
     }
 
     // The orientations of the searches: Some(true) both, Some(false) forward only, None both on a
