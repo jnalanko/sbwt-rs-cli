@@ -11,7 +11,7 @@
 //! searching the prefixes of the sources, and the dummy nodes that already exist (in index1 or
 //! index2) are found by following the edges of the source from the root, as far as they exist.
 
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 
 use crate::sbwt::SbwtIndex;
@@ -141,6 +141,9 @@ impl NeededDummies {
 ///
 /// The end mark is there because a source that is a dummy node has fewer than k characters, and A
 /// is 00, the same as the zeros after the end. For example, CA is 01 00 1 and then zeros.
+///
+/// The sources that share a prefix are next to each other in the order of the words.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PackedSource<W>(W);
 
 impl<W: AsRef<[u64]>> PackedSource<W> {
@@ -171,6 +174,20 @@ impl<W: AsRef<[u64]>> PackedSource<W> {
     fn char(&self, i: usize) -> usize {
         (self.0.as_ref()[i / 32] >> (62 - 2 * (i % 32))) as usize & 3
     }
+
+    /// The length of the longest common prefix, in characters.
+    fn lcp(&self, other: &Self) -> usize {
+        let (a, b) = (self.0.as_ref(), other.0.as_ref());
+        // The number of bits before the first difference: in the first word that differs, the leading
+        // zeros of the XOR are the bits that are equal
+        let equal_bits = match a.iter().zip(b).position(|(x, y)| x != y) {
+            Some(w) => 64 * w + (a[w] ^ b[w]).leading_zeros() as usize,
+            None => 64 * a.len(),
+        };
+        // The end mark of one can be equal to the first bit of a character of the other, so the equal
+        // bits can go on after the end of the shorter one
+        (equal_bits / 2).min(self.len()).min(other.len())
+    }
 }
 
 /// The dummy nodes that the dummy chains of the nodes `source_colexes` of index1 consist of, with
@@ -179,10 +196,11 @@ impl<W: AsRef<[u64]>> PackedSource<W> {
 /// difference gets it only as a needed node. Index1 needs select support. Runs in the current rayon
 /// thread pool.
 ///
-/// The existing nodes are listed, not marked in bit vectors over the merge plan: a source needs at
-/// most k of them, and there are few sources (a few thousand in a filter of 300 million k-mers),
-/// while bit vectors would take 5 bits per position of the merge plan (one for the node, and one
-/// per character for its edges), whatever the data.
+/// There can be billions of sources, e.g. in a filter that keeps one orientation of each k-mer, and
+/// each has k dummy nodes on its chain, most of which it shares with other sources near the root.
+/// The sources are therefore sorted by their first characters, and each source adds only the edges
+/// of its chain that are not on the chain of the source before it. So every edge is added once, and
+/// a node only as many times as it has edges.
 pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index2: Option<&SbwtIndex<SS>>, s1: &BitVec, s2: Option<&BitVec>, source_colexes: Vec<usize>, log_prefix: &str) -> NeededDummies {
     // The words of a source as an array of N words
     fn array<const N: usize>(words: &[u64]) -> [u64; N] { words.try_into().unwrap() }
@@ -214,8 +232,16 @@ fn read_source<SS: SubsetSeq, W: AsRef<[u64]>>(index1: &SbwtIndex<SS>, colex: us
     PackedSource::pack(reversed.iter().rev().copied(), words, to_words)
 }
 
+/// Where the first m characters α of a source are in the inputs.
+struct ChainStep {
+    range1: std::ops::Range<usize>, // The nodes of index1 that end with α
+    range2: Option<std::ops::Range<usize>>,
+    node1: Option<usize>, // The dummy node of α in index1, if it exists
+    node2: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn needed_dummies_packed<SS: SubsetSeq + Sync, W: AsRef<[u64]> + Send + Sync>(
+fn needed_dummies_packed<SS: SubsetSeq + Sync, W: AsRef<[u64]> + Ord + Send + Sync>(
     index1: &SbwtIndex<SS>,
     index2: Option<&SbwtIndex<SS>>,
     s1: &BitVec,
@@ -225,63 +251,99 @@ fn needed_dummies_packed<SS: SubsetSeq + Sync, W: AsRef<[u64]> + Send + Sync>(
     to_words: impl Fn(&[u64]) -> W + Sync,
     log_prefix: &str,
 ) -> NeededDummies {
+    // Sources per parallel task. Few in the tests, so that their small inputs have several chunks.
+    const CHUNK: usize = if cfg!(test) { 3 } else { 4096 };
     let k = index1.k();
     assert!(k <= NeededDummy::MAX_DOLLARS, "the repair of dummy chains supports k up to {}", NeededDummy::MAX_DOLLARS);
     assert!(s1.len() < 1 << NeededDummy::POS_BITS, "too many nodes for the repair of dummy chains");
 
     log::info!("{} Dummy repair: reconstructing {} source k-mer(s) via inverse-LF (parallel)", log_prefix, source_colexes.len());
-    let sources: Vec<PackedSource<W>> = source_colexes.par_iter()
+    let mut sources: Vec<PackedSource<W>> = source_colexes.par_iter()
         .map_init(|| (Vec::with_capacity(k), vec![0; n_words]), |(reversed, words), &colex| read_source(index1, colex, reversed, words, &to_words))
         .collect();
     drop(source_colexes);
+    // Puts the sources that share a prefix next to each other
+    sources.par_sort_unstable();
 
     log::info!("{} Dummy repair: finding the dummy chains of the sources in the merge plan", log_prefix);
     let select1 = Select::new(s1);
     let select2 = s2.map(Select::new);
+    // The number of edges on the chain of source i that are on the chain of the source before it: one
+    // per character of the prefix that the two share
+    let n_shared = |i: usize| if i == 0 { 0 } else { sources[i - 1].lcp(&sources[i]) };
+    let chunk_range = |chunk: usize| chunk * CHUNK..((chunk + 1) * CHUNK).min(sources.len());
+    // The nodes go directly to their places in one vector of the exact size, which is sorted in
+    // place, so that they are never in memory twice
+    let n_per_chunk: Vec<usize> = (0..sources.len().div_ceil(CHUNK)).into_par_iter()
+        .map(|chunk| chunk_range(chunk).map(|i| sources[i].len() - n_shared(i)).sum())
+        .collect();
+    let n_nodes = n_per_chunk.iter().sum::<usize>() + 1; // And the root
+    let mut nodes: Vec<NeededDummy> = (0..n_nodes).into_par_iter().map(|_| NeededDummy(0)).collect();
+    let (root, mut rest) = nodes.split_first_mut().unwrap();
+    *root = NeededDummy::existing_node(0, 0); // Always needed, also without sources
+    // Split the vector into the part of each chunk, so that the chunks can be filled in parallel
+    let mut chunk_nodes = Vec::<&mut [NeededDummy]>::with_capacity(n_per_chunk.len());
+    for &n in &n_per_chunk {
+        let (nodes_of_chunk, after) = rest.split_at_mut(n);
+        chunk_nodes.push(nodes_of_chunk);
+        rest = after;
+    }
 
-    let mut nodes: Vec<NeededDummy> = sources.par_iter().flat_map_iter(|source| {
-        let chars: Vec<usize> = (0..source.len()).map(|i| source.char(i)).collect();
-        let mut chain = Vec::<NeededDummy>::new();
-        // The root, with the edge to the first dummy node of the chain
-        chain.push(NeededDummy::existing_node(0, 1 << chars[0]));
-        let mut range1 = 0..index1.n_sets();
-        let mut range2 = index2.map(|index2| 0..index2.n_sets());
-        // The existing dummy nodes of the chain in each input, followed from the root
-        let mut node1 = Some(0);
-        let mut node2 = index2.map(|_| 0);
-        for m in 1..chars.len() {
-            // The dummy node with α = the first m characters, and k - m dollars
-            let c = chars[m - 1];
-            range1 = index1.lf_step(range1.start, c)..index1.lf_step(range1.end, c);
-            // A source is a node of index1 (the result has only nodes of index1), and every node of
-            // an SBWT but the root has an in-neighbor in it, so index1 has the whole chain of
-            // in-neighbors of the source: nodes that end with each of its prefixes
-            assert!(!range1.is_empty(), "a prefix of a source does not end a node of index1");
-            if let (Some(index2), Some(range)) = (index2, range2.as_mut()) {
-                *range = index2.lf_step(range.start, c)..index2.lf_step(range.end, c);
+    chunk_nodes.into_par_iter().enumerate().for_each(|(chunk, out)| {
+        let mut out = out.iter_mut();
+        // The steps for m = 0, 1, ... characters of the current source. Those of the prefix that it
+        // shares with the source before it are kept.
+        let mut steps = vec![ChainStep { range1: 0..index1.n_sets(), range2: index2.map(|index2| 0..index2.n_sets()), node1: Some(0), node2: index2.map(|_| 0) }];
+        for i in chunk_range(chunk) {
+            let source = &sources[i];
+            let first = n_shared(i);
+            // The first source of the chunk starts with the step for m = 0: the steps of the source
+            // before it are in another chunk
+            if i > chunk * CHUNK { steps.truncate(first + 1); }
+            for m in steps.len()..source.len() {
+                let step = next_step(index1, index2, &steps[m - 1], source.char(m - 1));
+                steps.push(step);
             }
-            node1 = node1.filter(|&v| index1.sbwt.set_contains(v, c as u8)).map(|v| index1.lf_step(v, c));
-            node2 = match (index2, node2) {
-                (Some(index2), Some(v)) => index2.sbwt.set_contains(v, c as u8).then(|| index2.lf_step(v, c)),
-                _ => None,
-            };
-            match (node1, node2) {
-                (Some(v), _) => chain.push(NeededDummy::existing_node(select1.select(v), 1 << chars[m])),
-                (None, Some(v)) => chain.push(NeededDummy::existing_node(select2.as_ref().unwrap().select(v), 1 << chars[m])),
-                (None, None) => {
-                    // Before the first node that ends with α, in index1 or in index2
-                    let pos1 = select1.select(range1.start);
-                    let pos2 = range2.as_ref().filter(|r| !r.is_empty()).map(|r| select2.as_ref().unwrap().select(r.start));
-                    chain.push(NeededDummy::new_node(pos2.map_or(pos1, |pos2| pos1.min(pos2)), k - m, 1 << chars[m]));
-                },
+            // The source before this one already added the nodes and edges for smaller m
+            for m in first..source.len() {
+                // The dummy node with α = the first m characters, and k - m dollars
+                let step = &steps[m];
+                let edges = 1 << source.char(m);
+                *out.next().unwrap() = match (step.node1, step.node2) {
+                    (Some(v), _) => NeededDummy::existing_node(select1.select(v), edges),
+                    (None, Some(v)) => NeededDummy::existing_node(select2.as_ref().unwrap().select(v), edges),
+                    (None, None) => {
+                        // Before the first node that ends with α, in index1 or in index2
+                        let pos1 = select1.select(step.range1.start);
+                        let pos2 = step.range2.as_ref().filter(|r| !r.is_empty()).map(|r| select2.as_ref().unwrap().select(r.start));
+                        NeededDummy::new_node(pos2.map_or(pos1, |pos2| pos1.min(pos2)), k - m, edges)
+                    },
+                };
             }
         }
-        chain
-    }).collect();
+        assert!(out.next().is_none(), "a chunk has fewer nodes than counted");
+    });
 
+    crate::util::log_memory(log_prefix, "while finding the dummy chains", &[
+        ("source k-mers", std::mem::size_of_val(&sources[..])), ("dummy nodes of the chains", std::mem::size_of_val(&nodes[..]))]);
     drop(sources);
-    nodes.push(NeededDummy::existing_node(0, 0)); // The root is always needed
     NeededDummies::from_nodes(nodes)
+}
+
+/// The step for αc from the step for α.
+fn next_step<SS: SubsetSeq>(index1: &SbwtIndex<SS>, index2: Option<&SbwtIndex<SS>>, step: &ChainStep, c: usize) -> ChainStep {
+    let range1 = index1.lf_step_interval(&step.range1, c);
+    // A source is a node of index1 (the result has only nodes of index1), and every node of
+    // an SBWT but the root has an in-neighbor in it, so index1 has the whole chain of
+    // in-neighbors of the source: nodes that end with each of its prefixes
+    assert!(!range1.is_empty(), "a prefix of a source does not end a node of index1");
+    let follow = |index: &SbwtIndex<SS>, v: usize| index.sbwt.set_contains(v, c as u8).then(|| index.lf_step(v, c));
+    ChainStep {
+        range1,
+        range2: index2.zip(step.range2.as_ref()).map(|(index2, range)| index2.lf_step_interval(range, c)),
+        node1: step.node1.and_then(|v| follow(index1, v)),
+        node2: index2.zip(step.node2).and_then(|(index2, v)| follow(index2, v)),
+    }
 }
 
 /// Select on a bit vector: the position of the j-th set bit, from the word of every 1024-th set bit.
