@@ -1423,14 +1423,14 @@ fn check_merge(seq1: &[u8], seq2: &[u8], k: usize, n_threads: usize) -> usize {
             }
         }
         // New nodes with their position before the first larger node, existing ones by position
-        let mut expected_new = Vec::<super::dummy_chains::NewDummy>::new();
+        let mut expected_new = Vec::<super::dummy_chains::NeededDummy>::new();
         let mut expected_existing = std::collections::BTreeMap::<usize, u8>::from([(0, 0)]); // The root is always needed
         for (node, edges) in expected_edges {
             match nodes.iter().position(|x| *x == node) {
                 Some(pos) => *expected_existing.entry(pos).or_insert(0) |= edges,
                 None => {
-                    let n_dollars = node.iter().take_while(|&&c| c == b'$').count() as u32;
-                    expected_new.push(super::dummy_chains::NewDummy { pos: nodes.iter().filter(|x| colex_less(x, &node)).count(), n_dollars, edges });
+                    let n_dollars = node.iter().take_while(|&&c| c == b'$').count();
+                    expected_new.push(super::dummy_chains::NeededDummy::new_node(nodes.iter().filter(|x| colex_less(x, &node)).count(), n_dollars, edges));
                 },
             }
         }

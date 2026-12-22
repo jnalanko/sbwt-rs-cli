@@ -11,7 +11,7 @@
 //! searching the prefixes of the sources, and the dummy nodes that already exist (in index1 or
 //! index2) are found by following the edges of the source from the root, as far as they exist.
 
-use rayon::iter::{Either, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 
 use crate::sbwt::SbwtIndex;
@@ -20,61 +20,118 @@ use crate::util::ACGT_TO_0123;
 
 type BitVec = bitvec::vec::BitVec<u64, bitvec::order::Lsb0>;
 
-/// A new dummy node that the sources need: inserted before the node at position `pos` of the
-/// merge plan. `edges` has bit c set if the node has an out-edge with character c: to the next node
-/// of the dummy chain of a source, or to the source itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NewDummy {
-    pub(crate) pos: usize,
-    pub(crate) n_dollars: u32,
-    pub(crate) edges: u8,
-}
+/// A dummy node that the sources need, packed into 64 bits because there can be billions of them.
+/// From the highest bit: whether the node exists (1 bit), its position (48 bits), its number of
+/// dollars, subtracted from the maximum (11 bits), and its edges (4 bits).
+///
+/// A new node (one that does not exist) is inserted before the node at position `pos` of the merge
+/// plan; an existing node is at position `pos`, and its number of dollars is not stored. Bit c of
+/// the edges is set if the node has an out-edge with character c that a source needs: to the next
+/// node of the dummy chain of the source, or to the source itself.
+///
+/// The order of the integers puts the new nodes first, sorted by position, and for equal positions
+/// by decreasing number of dollars (their colex order before the same node), and then the existing
+/// nodes, sorted by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NeededDummy(u64);
 
-impl NewDummy {
-    pub(crate) fn pos(self) -> usize { self.pos }
-    pub(crate) fn n_dollars(self) -> u32 { self.n_dollars }
-    pub(crate) fn edges(self) -> u8 { self.edges }
-}
+impl NeededDummy {
+    // The widths of the fields, from the lowest bits up. With the bit of EXISTS they fill the 64 bits.
+    const EDGE_BITS: u32 = 4; // One per character
+    const DOLLAR_BITS: u32 = 11;
+    const POS_BITS: u32 = 48;
+    /// The largest number of dollars that fits, and so the largest k that the repair supports.
+    const MAX_DOLLARS: usize = (1 << Self::DOLLAR_BITS) - 1;
+    /// The highest bit, set for the existing nodes, so that they sort after all new nodes.
+    const EXISTS: u64 = 1 << 63;
 
-/// A needed dummy node that exists, at position `pos` of the merge plan. `edges` has bit c set if
-/// a source goes through it with character c.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExistingDummy {
-    pub(crate) pos: usize,
-    pub(crate) edges: u8,
-}
+    /// A new node with `n_dollars` dollars, to insert before the node at position `pos`.
+    pub(crate) fn new_node(pos: usize, n_dollars: usize, edges: u8) -> Self {
+        // A value that is too large would change the fields above it. Only checked in debug builds,
+        // because this runs for every node: needed_dummies checks k and the number of positions once.
+        debug_assert!(pos < 1 << Self::POS_BITS && n_dollars <= Self::MAX_DOLLARS && edges < 1 << Self::EDGE_BITS);
+        // The dollars are subtracted from the maximum, so that more dollars give a smaller integer
+        Self((pos as u64) << (Self::DOLLAR_BITS + Self::EDGE_BITS) | ((Self::MAX_DOLLARS - n_dollars) as u64) << Self::EDGE_BITS | edges as u64)
+    }
 
-impl ExistingDummy {
-    pub(crate) fn pos(self) -> usize { self.pos }
-    pub(crate) fn edges(self) -> u8 { self.edges }
+    /// The existing node at position `pos`.
+    pub(crate) fn existing_node(pos: usize, edges: u8) -> Self {
+        // With the maximum number of dollars, the bits of the dollars are zeros for every existing
+        // node, so two entries for the same node differ only in their edges
+        Self(Self::new_node(pos, Self::MAX_DOLLARS, edges).0 | Self::EXISTS)
+    }
+
+    fn exists(self) -> bool {
+        self.0 & Self::EXISTS != 0
+    }
+
+    /// The position of an existing node, or of the node that a new node is inserted before.
+    pub(crate) fn pos(self) -> usize {
+        ((self.0 & !Self::EXISTS) >> (Self::DOLLAR_BITS + Self::EDGE_BITS)) as usize
+    }
+
+    /// The number of dollars of a new node.
+    pub(crate) fn n_dollars(self) -> usize {
+        debug_assert!(!self.exists());
+        // The remainder removes the bits of the position, above those of the dollars
+        Self::MAX_DOLLARS - (self.0 >> Self::EDGE_BITS) as usize % (1 << Self::DOLLAR_BITS)
+    }
+
+    /// One bit per character, set for the out-edges that the sources need.
+    pub(crate) fn edges(self) -> u8 {
+        (self.0 % (1 << Self::EDGE_BITS)) as u8
+    }
+
+    /// Whether the two are the same node, possibly with different edges.
+    fn is_same_node(self, other: Self) -> bool {
+        self.0 >> Self::EDGE_BITS == other.0 >> Self::EDGE_BITS
+    }
 }
 
 /// The dummy nodes that the dummy chains of the sources consist of (see [needed_dummies]).
 pub(crate) struct NeededDummies {
-    new: Vec<NewDummy>,
-    existing: Vec<ExistingDummy>,
+    nodes: Vec<NeededDummy>, // Sorted, each node once: first the new nodes, then the existing ones
+    n_new: usize,
 }
 
 impl NeededDummies {
-    /// From nodes that are sorted as [NeededDummies::new_nodes] and [NeededDummies::existing_nodes]
-    /// return them.
-    pub(crate) fn new(new: Vec<NewDummy>, existing: Vec<ExistingDummy>) -> Self {
-        Self { new, existing }
+    /// From nodes in any order, of which some can be there several times with different edges.
+    /// Works in place, in the current rayon thread pool.
+    pub(crate) fn from_nodes(mut nodes: Vec<NeededDummy>) -> Self {
+        nodes.par_sort_unstable();
+        // Keep each node once, with the edges of all its entries, which are next to each other after
+        // the sort. The first n_distinct entries are the nodes kept so far.
+        let mut n_distinct = 0;
+        for i in 0..nodes.len() {
+            let node = nodes[i];
+            if n_distinct > 0 && nodes[n_distinct - 1].is_same_node(node) {
+                nodes[n_distinct - 1].0 |= node.0; // Only the bits of the edges differ
+            } else {
+                nodes[n_distinct] = node;
+                n_distinct += 1;
+            }
+        }
+        nodes.truncate(n_distinct);
+        nodes.shrink_to_fit();
+        // The new nodes come first in the order
+        let n_new = nodes.partition_point(|d| !d.exists());
+        Self { nodes, n_new }
     }
 
     /// The new nodes, sorted by position, and for equal positions by decreasing number of dollars
     /// (their colex order before the same node), each node once
-    pub(crate) fn new_nodes(&self) -> &[NewDummy] {
-        &self.new
+    pub(crate) fn new_nodes(&self) -> &[NeededDummy] {
+        &self.nodes[..self.n_new]
     }
 
     /// The needed nodes that exist, the root included, sorted by position, each node once
-    pub(crate) fn existing_nodes(&self) -> &[ExistingDummy] {
-        &self.existing
+    pub(crate) fn existing_nodes(&self) -> &[NeededDummy] {
+        &self.nodes[self.n_new..]
     }
 
+    /// The memory of the list of nodes, for the log.
     pub(crate) fn size_in_bytes(&self) -> usize {
-        self.new.capacity() * std::mem::size_of::<NewDummy>() + self.existing.capacity() * std::mem::size_of::<ExistingDummy>()
+        self.nodes.capacity() * std::mem::size_of::<NeededDummy>()
     }
 }
 
@@ -90,18 +147,19 @@ impl NeededDummies {
 /// per character for its edges), whatever the data.
 pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index2: Option<&SbwtIndex<SS>>, s1: &BitVec, s2: Option<&BitVec>, sources: &[Vec<u8>]) -> NeededDummies {
     let k = index1.k();
+    assert!(k <= NeededDummy::MAX_DOLLARS, "the repair of dummy chains supports k up to {}", NeededDummy::MAX_DOLLARS);
+    assert!(s1.len() < 1 << NeededDummy::POS_BITS, "too many nodes for the repair of dummy chains");
     let select1 = Select::new(s1);
     let select2 = s2.map(Select::new);
-    let existing_node = |pos: usize, c: usize| Either::Right(ExistingDummy { pos, edges: 1 << c });
 
-    let (mut new, mut existing): (Vec<NewDummy>, Vec<ExistingDummy>) = sources.par_iter().flat_map_iter(|source| {
+    let mut nodes: Vec<NeededDummy> = sources.par_iter().flat_map_iter(|source| {
         assert_eq!(source.len(), k);
         // The characters after the dollars of a dummy source
         let chars: Vec<usize> = source.iter().skip_while(|&&c| c == b'$').map(|&c| ACGT_TO_0123[c as usize] as usize).collect();
         assert!(!chars.is_empty(), "the root is not a source");
-        let mut new = Vec::<Either<NewDummy, ExistingDummy>>::new();
+        let mut chain = Vec::<NeededDummy>::new();
         // The root, with the edge to the first dummy node of the chain
-        new.push(existing_node(0, chars[0]));
+        chain.push(NeededDummy::existing_node(0, 1 << chars[0]));
         let mut range1 = 0..index1.n_sets();
         let mut range2 = index2.map(|index2| 0..index2.n_sets());
         // The existing dummy nodes of the chain in each input, followed from the root
@@ -124,52 +182,21 @@ pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index
                 _ => None,
             };
             match (node1, node2) {
-                (Some(v), _) => new.push(existing_node(select1.select(v), chars[m])),
-                (None, Some(v)) => new.push(existing_node(select2.as_ref().unwrap().select(v), chars[m])),
+                (Some(v), _) => chain.push(NeededDummy::existing_node(select1.select(v), 1 << chars[m])),
+                (None, Some(v)) => chain.push(NeededDummy::existing_node(select2.as_ref().unwrap().select(v), 1 << chars[m])),
                 (None, None) => {
                     // Before the first node that ends with α, in index1 or in index2
                     let pos1 = select1.select(range1.start);
                     let pos2 = range2.as_ref().filter(|r| !r.is_empty()).map(|r| select2.as_ref().unwrap().select(r.start));
-                    new.push(Either::Left(NewDummy { pos: pos2.map_or(pos1, |pos2| pos1.min(pos2)), n_dollars: (k - m) as u32, edges: 1 << chars[m] }));
+                    chain.push(NeededDummy::new_node(pos2.map_or(pos1, |pos2| pos1.min(pos2)), k - m, 1 << chars[m]));
                 },
             }
         }
-        new
-    }).partition_map(|node| node);
+        chain
+    }).collect();
 
-    // Each existing node once, with the edges of all sources through it. The root is always needed.
-    existing.push(ExistingDummy { pos: 0, edges: 0 });
-    existing.par_sort_unstable_by_key(|e| e.pos);
-    let mut n_distinct = 0;
-    for i in 0..existing.len() {
-        let e = existing[i];
-        if n_distinct > 0 && existing[n_distinct - 1].pos == e.pos {
-            existing[n_distinct - 1].edges |= e.edges;
-            continue;
-        }
-        existing[n_distinct] = e;
-        n_distinct += 1;
-    }
-    existing.truncate(n_distinct);
-    existing.shrink_to_fit();
-
-    // Each new node once, with the edges of all sources through it
-    new.par_sort_unstable_by_key(|d| (d.pos, std::cmp::Reverse(d.n_dollars)));
-    let mut n_distinct = 0;
-    for i in 0..new.len() {
-        let d = new[i];
-        if n_distinct > 0 {
-            let last = &mut new[n_distinct - 1];
-            if last.pos == d.pos && last.n_dollars == d.n_dollars {
-                last.edges |= d.edges;
-                continue;
-            }
-        }
-        new[n_distinct] = d;
-        n_distinct += 1;
-    }
-    new.truncate(n_distinct);
-    NeededDummies::new(new, existing)
+    nodes.push(NeededDummy::existing_node(0, 0)); // The root is always needed
+    NeededDummies::from_nodes(nodes)
 }
 
 /// Select on a bit vector: the position of the j-th set bit, from the word of every 1024-th set bit.

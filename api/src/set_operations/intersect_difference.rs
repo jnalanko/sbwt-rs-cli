@@ -1156,7 +1156,7 @@ mod tests {
     use rayon::prelude::*;
 
     use super::{insert_dummies_column, BitVec, NeededDummies};
-    use crate::set_operations::dummy_chains::NewDummy;
+    use crate::set_operations::dummy_chains::NeededDummy;
 
     /// insert_dummies_column as it was, bit by bit: the reference for the range copies.
     fn by_bit(pieces: &[std::ops::Range<usize>], dummies: &NeededDummies, new_bit: bool, bit: impl Fn(usize, bool) -> bool + Sync) -> BitVec {
@@ -1186,14 +1186,10 @@ mod tests {
         let mut is_leader: BitVec = (0..n).map(|_| rng.next_u32() % 4 == 0).collect();
         if n > 0 { is_leader.set(0, true); }
         let leaders: Vec<usize> = is_leader.iter_ones().collect();
-        let mut new: Vec<NewDummy> = (0..n_new).filter(|_| !leaders.is_empty()).map(|_| NewDummy {
-            pos: leaders[rng.next_u32() as usize % leaders.len()],
-            n_dollars: 1 + rng.next_u32() % 3,
-            edges: 1,
+        let new: Vec<NeededDummy> = (0..n_new).filter(|_| !leaders.is_empty()).map(|_| {
+            NeededDummy::new_node(leaders[rng.next_u32() as usize % leaders.len()], 1 + rng.next_u32() as usize % 3, 1)
         }).collect();
-        new.sort_by_key(|d| (d.pos, std::cmp::Reverse(d.n_dollars)));
-        new.dedup_by_key(|d| (d.pos, d.n_dollars));
-        (column, is_leader, NeededDummies::new(new, Vec::new()))
+        (column, is_leader, NeededDummies::from_nodes(new))
     }
 
     /// The range copies give the same columns as bit by bit, for each kind of column, with pieces
