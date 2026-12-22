@@ -1139,6 +1139,7 @@ fn intersect_or_difference<SS: SubsetSeq + Send + Sync + Clone>(
             merged_length, result_length - n_incoming, // capacity hint
             difference, n_threads, &thread_pool,
         );
+        drop(has_incoming); // A bit per node of index1, not needed during the repair, which is the memory peak
         rows_with_dummy_repair(
             index1, second, interleaving, source_colexes, redundant_s1.as_ref(),
             sigma, k, difference, return_positions, n_threads, &thread_pool,
