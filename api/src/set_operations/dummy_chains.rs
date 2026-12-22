@@ -30,6 +30,12 @@ pub(crate) struct NewDummy {
     pub(crate) edges: u8,
 }
 
+impl NewDummy {
+    pub(crate) fn pos(self) -> usize { self.pos }
+    pub(crate) fn n_dollars(self) -> u32 { self.n_dollars }
+    pub(crate) fn edges(self) -> u8 { self.edges }
+}
+
 /// A needed dummy node that exists, at position `pos` of the merge plan. `edges` has bit c set if
 /// a source goes through it with character c.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,13 +44,38 @@ pub(crate) struct ExistingDummy {
     pub(crate) edges: u8,
 }
 
+impl ExistingDummy {
+    pub(crate) fn pos(self) -> usize { self.pos }
+    pub(crate) fn edges(self) -> u8 { self.edges }
+}
+
 /// The dummy nodes that the dummy chains of the sources consist of (see [needed_dummies]).
 pub(crate) struct NeededDummies {
+    new: Vec<NewDummy>,
+    existing: Vec<ExistingDummy>,
+}
+
+impl NeededDummies {
+    /// From nodes that are sorted as [NeededDummies::new_nodes] and [NeededDummies::existing_nodes]
+    /// return them.
+    pub(crate) fn new(new: Vec<NewDummy>, existing: Vec<ExistingDummy>) -> Self {
+        Self { new, existing }
+    }
+
     /// The new nodes, sorted by position, and for equal positions by decreasing number of dollars
     /// (their colex order before the same node), each node once
-    pub(crate) new: Vec<NewDummy>,
+    pub(crate) fn new_nodes(&self) -> &[NewDummy] {
+        &self.new
+    }
+
     /// The needed nodes that exist, the root included, sorted by position, each node once
-    pub(crate) existing: Vec<ExistingDummy>,
+    pub(crate) fn existing_nodes(&self) -> &[ExistingDummy] {
+        &self.existing
+    }
+
+    pub(crate) fn size_in_bytes(&self) -> usize {
+        self.new.capacity() * std::mem::size_of::<NewDummy>() + self.existing.capacity() * std::mem::size_of::<ExistingDummy>()
+    }
 }
 
 /// The dummy nodes that the dummy chains of `sources` (nodes of index1 in ascii, with `$` for the
@@ -138,7 +169,7 @@ pub(crate) fn needed_dummies<SS: SubsetSeq + Sync>(index1: &SbwtIndex<SS>, index
         n_distinct += 1;
     }
     new.truncate(n_distinct);
-    NeededDummies { new, existing }
+    NeededDummies::new(new, existing)
 }
 
 /// Select on a bit vector: the position of the j-th set bit, from the word of every 1024-th set bit.

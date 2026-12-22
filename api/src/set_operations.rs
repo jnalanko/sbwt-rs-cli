@@ -1434,13 +1434,13 @@ fn check_merge(seq1: &[u8], seq2: &[u8], k: usize, n_threads: usize) -> usize {
                 },
             }
         }
-        expected_new.sort_by_key(|d| (d.pos, std::cmp::Reverse(d.n_dollars)));
+        expected_new.sort_by_key(|d| (d.pos(), std::cmp::Reverse(d.n_dollars())));
 
         let needed = super::dummy_chains::needed_dummies(&index1, index2.as_ref(), &s1, s2.as_ref(), &sources);
-        assert_eq!(needed.new, expected_new, "{case}");
+        assert_eq!(needed.new_nodes(), expected_new, "{case}");
         // Sorted by position, each node once, with the edges of all sources through it
-        assert!(needed.existing.windows(2).all(|w| w[0].pos < w[1].pos), "{case}: existing nodes not sorted, or twice");
-        let existing: std::collections::BTreeMap<usize, u8> = needed.existing.iter().map(|e| (e.pos, e.edges)).collect();
+        assert!(needed.existing_nodes().windows(2).all(|w| w[0].pos() < w[1].pos()), "{case}: existing nodes not sorted, or twice");
+        let existing: std::collections::BTreeMap<usize, u8> = needed.existing_nodes().iter().map(|e| (e.pos(), e.edges())).collect();
         assert_eq!(existing, expected_existing, "{case}");
         (expected_new.len(), expected_existing.len())
     }

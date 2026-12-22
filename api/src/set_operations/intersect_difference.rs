@@ -11,7 +11,7 @@ use crate::sbwt::*;
 use crate::atomic_bitmap::AtomicBitmap;
 use super::interleaving::{MergeInterleaving, ThreeWayInterleaving,
     compute_piece_ranges, compute_piece_ranges_three_way, count_result_nodes_per_piece, is_result_node};
-use super::dummy_chains::{needed_dummies, ExistingDummy, NeededDummies, NewDummy};
+use super::dummy_chains::{needed_dummies, NeededDummies};
 use super::common::{allocate_rows, transpose_and_concat_pieces, build_index,
     word_and_popcount_range, word_diff_popcount_range};
 
@@ -412,8 +412,8 @@ fn insert_dummies(merge_plan: Arc<MergeInterleaving>, dummies: &NeededDummies, n
     // The new dummy nodes, and the needed nodes that exist, each after the new nodes inserted
     // before it or before an earlier position
     let mut s3 = insert_dummies_column(&pieces, dummies, old_is_leader, true, None, false);
-    for e in &dummies.existing {
-        s3.set(e.pos + dummies.new.partition_point(|d| d.pos <= e.pos), true);
+    for e in dummies.existing_nodes() {
+        s3.set(e.pos() + dummies.new_nodes().partition_point(|d| d.pos() <= e.pos()), true);
     }
     let is_leader = insert_dummies_column(&pieces, dummies, old_is_leader, true, Some(old_is_leader), true);
     ThreeWayInterleaving { s1, s2, s3, is_leader }
@@ -435,19 +435,19 @@ fn insert_dummies_column(pieces: &[Range<usize>], dummies: &NeededDummies, is_le
     };
     let parts: Vec<BitVec> = pieces.par_iter().map(|range| {
         // The new dummies of this piece, which come before their position
-        let first = dummies.new.partition_point(|d| d.pos < range.start);
-        let last = dummies.new.partition_point(|d| d.pos < range.end);
+        let first = dummies.new_nodes().partition_point(|d| d.pos() < range.start);
+        let last = dummies.new_nodes().partition_point(|d| d.pos() < range.end);
         let mut part = BitVec::with_capacity(range.len() + last - first);
         let mut copied = range.start; // The positions before this one are in part
         let mut i = first;
         while i < last {
-            let pos = dummies.new[i].pos;
+            let pos = dummies.new_nodes()[i].pos();
             assert!(is_leader[pos], "a new dummy node is not before the first node of a group");
             copy(&mut part, copied..pos);
             let mut joins_group = false; // Whether the last new node before pos has one dollar
-            while i < last && dummies.new[i].pos == pos {
+            while i < last && dummies.new_nodes()[i].pos() == pos {
                 part.push(new_bit);
-                joins_group = dummies.new[i].n_dollars == 1;
+                joins_group = dummies.new_nodes()[i].n_dollars() == 1;
                 i += 1;
             }
             copied = pos;
@@ -466,7 +466,7 @@ fn insert_dummies_column(pieces: &[Range<usize>], dummies: &NeededDummies, is_le
 /// The out-edges of the s3 nodes of the merge plan of the dummy repair (see [insert_dummies]), read
 /// from the needed dummy nodes without copying them to the positions of that merge plan. A position
 /// that is in neither input is a new dummy node, and the new dummy nodes are in the order of
-/// `dummies.new`; any other position p is position p - (the number of new nodes before it) of the
+/// `dummies.new_nodes()`; any other position p is position p - (the number of new nodes before it) of the
 /// merge plan that the needed dummy nodes refer to.
 struct S3Edges<'a> {
     dummies: &'a NeededDummies,
@@ -479,15 +479,15 @@ impl<'a> S3Edges<'a> {
     fn new(dummies: &'a NeededDummies, start: usize) -> Self {
         // The i-th new node is at position pos + i, after the i new nodes before it, so these
         // positions increase with i
-        let new = &dummies.new;
+        let new = dummies.new_nodes();
         let (mut lo, mut hi) = (0, new.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if new[mid].pos + mid < start { lo = mid + 1 } else { hi = mid }
+            if new[mid].pos() + mid < start { lo = mid + 1 } else { hi = mid }
         }
         // The position in the merge plan that the needed dummy nodes refer to
         let old_start = start - lo;
-        Self { dummies, n_new_before: lo, next_existing: dummies.existing.partition_point(|e| e.pos < old_start) }
+        Self { dummies, n_new_before: lo, next_existing: dummies.existing_nodes().partition_point(|e| e.pos() < old_start) }
     }
 
     /// Writes the out-edges of the s3 node at `pos` into `edges` if `read`, and moves past `pos`,
@@ -495,19 +495,19 @@ impl<'a> S3Edges<'a> {
     fn advance(&mut self, pos: usize, read: bool, is_new: bool, edges: &mut [bool]) {
         if read {
             if is_new {
-                let d = &self.dummies.new[self.n_new_before];
-                debug_assert_eq!(d.pos + self.n_new_before, pos);
-                for (c, e) in edges.iter_mut().enumerate() { *e = (d.edges >> c) & 1 == 1; }
+                let d = self.dummies.new_nodes()[self.n_new_before];
+                debug_assert_eq!(d.pos() + self.n_new_before, pos);
+                for (c, e) in edges.iter_mut().enumerate() { *e = (d.edges() >> c) & 1 == 1; }
             } else {
                 let old = pos - self.n_new_before;
                 // The positions come in order, so the node is found by moving forward in the list
-                let existing = &self.dummies.existing;
-                while existing[self.next_existing].pos < old {
+                let existing = self.dummies.existing_nodes();
+                while existing[self.next_existing].pos() < old {
                     self.next_existing += 1;
                 }
                 let node = existing[self.next_existing];
-                debug_assert_eq!(node.pos, old, "an s3 node is neither new nor an existing needed node");
-                for (c, e) in edges.iter_mut().enumerate() { *e = (node.edges >> c) & 1 == 1; }
+                debug_assert_eq!(node.pos(), old, "an s3 node is neither new nor an existing needed node");
+                for (c, e) in edges.iter_mut().enumerate() { *e = (node.edges() >> c) & 1 == 1; }
             }
         }
         self.n_new_before += is_new as usize;
@@ -672,13 +672,13 @@ fn rows_with_dummy_repair<SS: SubsetSeq + Send + Sync + Clone>(
     drop(source_kmers);
     // The memory of the dummy repair, the peak of filter, in the log: what it consists of
     let bytes = |bits: &BitVec| bits.capacity() / 8;
-    let dummies_bytes = dummies.new.capacity() * std::mem::size_of::<NewDummy>() + dummies.existing.capacity() * std::mem::size_of::<ExistingDummy>();
+    let dummies_bytes = dummies.size_in_bytes();
     let dead_bytes = redundant_s1.map_or(0, bytes);
     crate::util::log_memory(log_prefix, "after finding the dummy chains", &[
         ("merge plan", bytes(&merge_plan.s1) + bytes(&merge_plan.s2) + bytes(&merge_plan.is_dummy) + bytes(&merge_plan.is_leader)),
         ("needed dummies", dummies_bytes), ("dead chains", dead_bytes)]);
 
-    log::info!("{} Dummy repair: inserting {} new dummy node(s) into the merge plan", log_prefix, dummies.new.len());
+    log::info!("{} Dummy repair: inserting {} new dummy node(s) into the merge plan", log_prefix, dummies.new_nodes().len());
     // Frees the merge plan as it goes, if this is its only reference
     let three_way = thread_pool.install(|| insert_dummies(merge_plan, &dummies, n_threads));
     let three_way_bytes = bytes(&three_way.s1) + bytes(&three_way.s2) + bytes(&three_way.s3) + bytes(&three_way.is_leader);
@@ -1161,15 +1161,15 @@ mod tests {
     /// insert_dummies_column as it was, bit by bit: the reference for the range copies.
     fn by_bit(pieces: &[std::ops::Range<usize>], dummies: &NeededDummies, new_bit: bool, bit: impl Fn(usize, bool) -> bool + Sync) -> BitVec {
         let parts: Vec<BitVec> = pieces.par_iter().map(|range| {
-            let first = dummies.new.partition_point(|d| d.pos < range.start);
-            let last = dummies.new.partition_point(|d| d.pos < range.end);
-            let mut next = dummies.new[first..last].iter().peekable();
+            let first = dummies.new_nodes().partition_point(|d| d.pos() < range.start);
+            let last = dummies.new_nodes().partition_point(|d| d.pos() < range.end);
+            let mut next = dummies.new_nodes()[first..last].iter().peekable();
             let mut part = BitVec::new();
             for pos in range.clone() {
                 let mut joins_group = false;
-                while let Some(d) = next.next_if(|d| d.pos == pos) {
+                while let Some(d) = next.next_if(|d| d.pos() == pos) {
                     part.push(new_bit);
-                    joins_group = d.n_dollars == 1;
+                    joins_group = d.n_dollars() == 1;
                 }
                 part.push(bit(pos, joins_group));
             }
@@ -1193,7 +1193,7 @@ mod tests {
         }).collect();
         new.sort_by_key(|d| (d.pos, std::cmp::Reverse(d.n_dollars)));
         new.dedup_by_key(|d| (d.pos, d.n_dollars));
-        (column, is_leader, NeededDummies { new, existing: Vec::new() })
+        (column, is_leader, NeededDummies::new(new, Vec::new()))
     }
 
     /// The range copies give the same columns as bit by bit, for each kind of column, with pieces
@@ -1206,7 +1206,7 @@ mod tests {
                 let (column, is_leader, dummies) = random_plan(n, n_new, n as u64);
                 for n_pieces in [1, 3, 7] {
                     let pieces = crate::util::segment_range(0..n, n_pieces);
-                    let case = format!("n {n}, {} new, {n_pieces} piece(s)", dummies.new.len());
+                    let case = format!("n {n}, {} new, {n_pieces} piece(s)", dummies.new_nodes().len());
                     assert_eq!(insert_dummies_column(&pieces, &dummies, &is_leader, false, Some(&column), false),
                         by_bit(&pieces, &dummies, false, |pos, _| column[pos]), "s1/s2, {case}");
                     assert_eq!(insert_dummies_column(&pieces, &dummies, &is_leader, true, None, false),
@@ -1235,7 +1235,7 @@ mod tests {
             let slow = by_bit(&pieces, &dummies, false, |pos, _| column[pos]);
             let slow_s = t.elapsed().as_secs_f64();
             assert_eq!(fast, slow);
-            println!("{} positions, {} new dummy nodes: range copies {:.2} s, bit by bit {:.2} s", n, dummies.new.len(), fast_s, slow_s);
+            println!("{} positions, {} new dummy nodes: range copies {:.2} s, bit by bit {:.2} s", n, dummies.new_nodes().len(), fast_s, slow_s);
         });
     }
 }
