@@ -284,7 +284,7 @@ impl MergeInterleaving {
                             mark_group_starts(c1, &mut group_starts1);
                             mark_group_starts(c2, &mut group_starts2);
                         }
-                        let group_starts = if round == k-1 { Some((&group_starts1[..], &group_starts2[..])) } else { None };
+                        let group_starts = if round == k-1 { Some((group_starts1, group_starts2)) } else { None };
                         refine_segmentation(s1, s2, c1, c2, pieces, group_starts)
                     },
                     (Compact(c1), Compact(c2)) => {
@@ -292,7 +292,7 @@ impl MergeInterleaving {
                             mark_group_starts(c1, &mut group_starts1);
                             mark_group_starts(c2, &mut group_starts2);
                         }
-                        let group_starts = if round == k-1 { Some((&group_starts1[..], &group_starts2[..])) } else { None };
+                        let group_starts = if round == k-1 { Some((group_starts1, group_starts2)) } else { None };
                         refine_segmentation(s1, s2, c1, c2, pieces, group_starts)
                     },
                     _ => panic!("Programmer messed up")
@@ -835,12 +835,13 @@ fn refine_piece_last_round<V: ReadOnlyIntVector + Send + Sync>(s1: &BitVec, s2: 
 // the smallest k-mer in each group of k-mers with the same suffix of length (k-1).
 // The last round needs group_starts: the starts of the (k-1)-suffix groups of the two inputs.
 // This function runs in parallel, so a rayon thread pool must be initialized.
-fn refine_segmentation<V: ReadOnlyIntVector + Send + Sync>(s1: BitVec, s2: BitVec, chars1: &V, chars2: &V, input_pieces: Vec<(usize, usize, Range<usize>, Range<usize>)>, group_starts: Option<(&[u64], &[u64])>) -> (BitVec, BitVec, Option<BitVec>) {
+fn refine_segmentation<V: ReadOnlyIntVector + Send + Sync>(s1: BitVec, s2: BitVec, chars1: &V, chars2: &V, input_pieces: Vec<(usize, usize, Range<usize>, Range<usize>)>, group_starts: Option<(Vec<u64>, Vec<u64>)>) -> (BitVec, BitVec, Option<BitVec>) {
+    let last_round = group_starts.is_some();
     let output_pieces: Vec<(BitVec, BitVec, Option<BitVec>)> = input_pieces.par_iter().map(|piece| {
         let (c1_i, c2_1, s1_range, s2_range) = piece;
-        match group_starts {
+        match &group_starts {
             Some((starts1, starts2)) => {
-                let (a, b, leaders) = refine_piece_last_round(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone(), starts1, starts2);
+                let (a, b, leaders) = refine_piece_last_round(&s1, &s2, chars1, chars2, *c1_i, *c2_1, s1_range.clone(), s2_range.clone(), &starts1, &starts2);
                 (a, b, Some(leaders))
             },
             None => {
@@ -850,9 +851,9 @@ fn refine_segmentation<V: ReadOnlyIntVector + Send + Sync>(s1: BitVec, s2: BitVe
         }
     }).collect();
 
-    let last_round = group_starts.is_some();
 
     // Free memory
+    drop(group_starts);
     drop(s1);
     drop(s2);
 
