@@ -12,6 +12,7 @@ use crate::atomic_bitmap::AtomicBitmap;
 use super::interleaving::{MergeInterleaving, ThreeWayInterleaving,
     compute_piece_ranges, compute_piece_ranges_three_way, count_result_nodes_per_piece, is_result_node};
 use super::dummy_chains::{needed_dummies, NeededDummies};
+use crate::util::to_u64_words;
 use super::common::{allocate_rows, transpose_and_concat_pieces, build_index,
     word_and_popcount_range, word_diff_popcount_range};
 
@@ -948,14 +949,6 @@ pub fn filter_with_removed_positions<SS: SubsetSeq + Send + Sync + Clone>(
     let _ = optimize_peak_ram; // No effect: the merge plan is given, and the repair computes none
     filter_impl(index, keep, group_starts, new_prefix_lookup_table_length, true, n_threads)
         .map(with_removed_positions)
-}
-
-/// A bit vector with usize words, as computed for an index, with the u64 words of this module.
-fn to_u64_words(bits: bitvec::vec::BitVec) -> BitVec {
-    let n = bits.len();
-    let mut result = BitVec::from_vec(bits.into_vec().into_iter().map(|w| w as u64).collect());
-    result.truncate(n);
-    result
 }
 
 #[allow(clippy::type_complexity)]

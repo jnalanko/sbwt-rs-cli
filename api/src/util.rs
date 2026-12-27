@@ -211,6 +211,14 @@ pub(crate) fn log_memory(log_prefix: &str, when: &str, parts: &[(&str, usize)]) 
     log::info!("{} Memory {}: resident {}; {}", log_prefix, when, resident, parts.join(", "));
 }
 
+/// A bit vector with usize words, as computed for an index, as one with u64 words.
+pub(crate) fn to_u64_words(bits: bitvec::vec::BitVec) -> BitVec {
+    let n = bits.len();
+    let mut result = BitVec::from_vec(bits.into_vec().into_iter().map(|w| w as u64).collect());
+    result.truncate(n);
+    result
+}
+
 /// A bit vector with u64 words as one with usize words, the words of a [crate::dbg::Dbg].
 pub(crate) fn to_usize_words(bits: BitVec) -> bitvec::vec::BitVec {
     let n = bits.len();

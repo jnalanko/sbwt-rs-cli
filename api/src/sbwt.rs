@@ -1738,7 +1738,7 @@ impl<T> WalkWorker<T> {
     }
 }
 
-fn complement(c: u8) -> u8 {
+pub(crate) fn complement(c: u8) -> u8 {
     match c {
         b'A' => b'T',
         b'C' => b'G',
