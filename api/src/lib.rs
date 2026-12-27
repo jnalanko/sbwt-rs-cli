@@ -221,8 +221,6 @@ pub use subset_correction_sets::*;
 mod interleaved_rank;
 pub use interleaved_rank::SubsetInterleavedMatrix;
 
-mod reorient;
-
 mod one_orientation;
 pub use one_orientation::{select_one_orientation, OrientationSelectionStats};
 
@@ -330,10 +328,8 @@ impl crate::SeqStream for JSeqIOSeqStreamWrapper {
 /// ```
 /// 
 ///
-/// The result is the same as with the non-switching BFS of the crate `unitig_flipper`, which
-/// keeps the sequences and their reverse complements in memory and needs several hundred bytes
-/// per sequence; this needs about 70 (sequences of ACGT only; k - 1 > 64 falls back to
-/// `unitig_flipper`).
+/// This calls [unitig_flipper::optimize_unitig_orientation]: see there for the requirements on the
+/// input (sequences of ACGT only) and the memory use.
 pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize, n_threads: usize) -> Vec<Orientation> {
-    reorient::optimize_unitig_orientation(input, k, n_threads)
+    unitig_flipper::optimize_unitig_orientation(UnitigFlipperSeqStreamWrapper { inner: input }, k, n_threads)
 }

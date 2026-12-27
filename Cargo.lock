@@ -1327,9 +1327,9 @@ checksum = "3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b"
 
 [[package]]
 name = "unitig_flipper"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f649a76ee7f2c9c97acf23e0cd00af898143e7d6f8a2a0c161ad902fa0d98ab"
+checksum = "b642affbbeab04546c01670a0de7e2d7631d8aad262f55c2b96601827f3578ff"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1337,6 +1337,7 @@ dependencies = [
  "jseqio",
  "log",
  "rand 0.8.5",
+ "rayon",
 ]
 
 [[package]]
