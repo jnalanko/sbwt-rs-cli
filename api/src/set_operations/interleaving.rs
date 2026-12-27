@@ -326,8 +326,6 @@ impl MergeInterleaving {
                 }
             }
 
-            drop(group_starts1);
-            drop(group_starts2);
             drop(temp_char_buf_1);
             drop(temp_char_buf_2);
 
