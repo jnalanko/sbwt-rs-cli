@@ -414,17 +414,6 @@ fn orient_unitigs_command(matches: &clap::ArgMatches) {
     log::info!("Wrote the oriented unitigs to {}", outfile.display());
 }
 
-// The output files of remove-revcomp get the suffix _one_orientation on the prefix,
-// unless the prefix already ends with it.
-fn one_orientation_prefix(prefix: &Path) -> PathBuf {
-    if prefix.to_string_lossy().ends_with("_one_orientation") {
-        return prefix.to_path_buf();
-    }
-    let mut s = prefix.as_os_str().to_os_string();
-    s.push("_one_orientation");
-    PathBuf::from(s)
-}
-
 // `prefix` followed by `ext` (PathBuf::set_extension would replace an extension in the prefix).
 fn path_with(prefix: &Path, ext: &str) -> PathBuf {
     let mut s = prefix.as_os_str().to_os_string();
@@ -1601,12 +1590,12 @@ fn exit_with_error(message: &str) -> ! {
 // sbwt::filter_to_one_orientation.
 fn remove_revcomp_command(matches: &clap::ArgMatches) {
     let indexfile = matches.get_one::<PathBuf>("index").unwrap();
-    let out_prefix = one_orientation_prefix(matches.get_one::<PathBuf>("output-prefix").unwrap());
+    let out_prefix = matches.get_one::<PathBuf>("output-prefix").unwrap();
     let target_type = matches.get_one::<String>("type").unwrap();
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
     let start = std::time::Instant::now();
 
-    let sbwt_path = path_with(&out_prefix, ".sbwt");
+    let sbwt_path = path_with(out_prefix, ".sbwt");
     if sbwt_path.exists() && sbwt_path.canonicalize().unwrap() == indexfile.canonicalize().unwrap() {
         exit_with_error("the output file may not be the input file");
     }
@@ -1650,13 +1639,13 @@ fn remove_revcomp_command(matches: &clap::ArgMatches) {
     };
 
     if matches.get_flag("build-lcs") {
-        let path = path_with(&out_prefix, ".lcs");
+        let path = path_with(out_prefix, ".lcs");
         log::info!("Building the LCS array");
         let n_bytes = index.build_lcs(n_threads, false).serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
         log::info!("Wrote the LCS array to {}: {} bytes", path.display(), n_bytes);
     }
     if matches.get_flag("build-sufgroups") {
-        let path = path_with(&out_prefix, ".sufgroups");
+        let path = path_with(out_prefix, ".sufgroups");
         log::info!("Building the suffix-group bit vector");
         let n_bytes = sufgroups_from_sbwt(&index, n_threads, false).serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
         log::info!("Wrote the suffix-group bit vector to {}: {} bytes", path.display(), n_bytes);
@@ -2251,7 +2240,7 @@ fn main() {
                 .value_parser(clap::value_parser!(std::path::PathBuf))
             )
             .arg(clap::Arg::new("output-prefix")
-                .help("Prefix for the output filenames, to which _one_orientation is added (unless it ends with it already). Writes to file [prefix].sbwt, and also [prefix].lcs if --build-lcs is given and [prefix].sufgroups if --build-sufgroups is given.")
+                .help("Prefix for the output filenames. Writes to file [prefix].sbwt, and also [prefix].lcs if --build-lcs is given and [prefix].sufgroups if --build-sufgroups is given.")
                 .short('o')
                 .long("output-prefix")
                 .required(true)
