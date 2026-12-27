@@ -8,7 +8,7 @@ mod canonical;
 pub use interleaving::{MergeInterleaving, ThreeWayInterleaving, result_k_minus_1_marks};
 pub use merge::{merge, merge_without_cleanup, merge_with_removed_positions};
 pub use intersect_difference::{intersect, intersect_with_removed_positions, difference, difference_with_removed_positions, filter, filter_with_removed_positions};
-pub use canonical::{found_in_either_orientation, canonical_intersect, canonical_difference, canonical_union_filter, canonical_union_rebuild};
+pub use canonical::{found_in_either_orientation, canonical_intersect, canonical_difference, canonical_union_filter};
 
 #[cfg(test)]
 mod tests {

@@ -227,12 +227,17 @@ fn read_lines(path: &PathBuf) -> Vec<PathBuf> {
 fn run_builder<SS: SubsetSeq + Send + Sync>(matches: &clap::ArgMatches, reader: Box<dyn crate::SeqStream + Send>) -> (SbwtIndex<SS>, Option<LcsArray>, Option<Sufgroups>, RevCompProperty) {
     let build_lcs = matches.get_flag("build-lcs");
     let build_sufgroups = matches.get_flag("build-sufgroups");
+    let unitigs_unchecked = matches.get_flag("from-unitigs-unchecked");
+    if unitigs_unchecked {
+        log::warn!("Not checking that every k-mer is in the input in one orientation only");
+    }
     // run_with_sufgroups if the marks are wanted, run otherwise; with the RevCompProperty that the
     // builder gives the index. This is a macro because the builders are different types without a
     // common trait, so that a closure or a generic function could not take all of them.
     macro_rules! run {
         ($builder:expr) => {{
-            let rev_comp = $builder.rev_comp_property();
+            // The builder is not told about --from-unitigs-unchecked, because it would run the check
+            let rev_comp = if unitigs_unchecked { RevCompProperty::Disjoint } else { $builder.rev_comp_property() };
             if build_sufgroups {
                 let (sbwt, lcs, sufgroups) = $builder.run_with_sufgroups();
                 (sbwt, lcs, Some(sufgroups), rev_comp)
@@ -585,15 +590,19 @@ fn compute_sufgroups(index: &SbwtIndexVariant, indexfile: &std::path::Path, n_th
         }
         Err(_) => {
             log::info!("No LCS array found at {} -> computing the suffix-group bit vector from the SBWT", lcs_path.display());
-            match &index.index {
-                SbwtIndexType::SubsetMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
-                SbwtIndexType::SubsetCorrectionSets(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
-                SbwtIndexType::SubsetInterleavedMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
-            }
+            sufgroups_from_sbwt(index, n_threads, low_ram)
         }
     };
     assert_eq!(sufgroups.len(), index.n_sets());
     sufgroups
+}
+
+fn sufgroups_from_sbwt(index: &SbwtIndexVariant, n_threads: usize, low_ram: bool) -> Sufgroups {
+    match &index.index {
+        SbwtIndexType::SubsetMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
+        SbwtIndexType::SubsetCorrectionSets(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
+        SbwtIndexType::SubsetInterleavedMatrix(sbwt) => Sufgroups::from_sbwt(sbwt, n_threads, low_ram),
+    }
 }
 
 // The query batches (sbwt::QueryBatch) of lookup and matching-statistics: at least Themisto's
@@ -1582,133 +1591,87 @@ fn transform_index(index: SbwtIndexType, target_type: &str) -> SbwtIndexType {
 }
 
 
-// `sbwt remove-revcomp`: an index with one orientation of every k-mer pair, from an existing index,
-// without the original data (exactly half the k-mers for an index built with reverse complements;
-// k-mers whose reverse complement is not in the index are kept). Steps:
-// 1. the unitigs of the index, to a temporary file (Dbg::parallel_export_unitigs; the suffix group
-//    suffix group marks from index.sufgroups, else from index.lcs, else computed from the index);
-// 2. one k-mer of every pair, in maximal runs per unitig, to a second temporary file
-//    (sbwt::select_one_orientation, with the suffix group marks of step 1);
-// 3. the orientations of the kept sequences, so that neighbouring ones link up
-//    (sbwt::optimize_unitig_orientation), and the new index built from them in those orientations,
-//    marked as a one-orientation index, with the same k and prefix lookup table length.
-// If the index has no k-mer whose reverse complement is in it too, nothing is removed and nothing
-// is built: an index that is not marked is written marked (in the type of --type); a marked one is
-// left as it is.
-// An index marked as a one-orientation index is trusted: it is not checked, and nothing is written.
+// Prints the error and exits. For problems with the input, where a panic message would not help.
+fn exit_with_error(message: &str) -> ! {
+    eprintln!("Error: {}", message);
+    std::process::exit(1);
+}
+
+// `sbwt remove-revcomp`: keeps one k-mer of every pair of a k-mer and its reverse complement, with
+// sbwt::filter_to_one_orientation.
 fn remove_revcomp_command(matches: &clap::ArgMatches) {
     let indexfile = matches.get_one::<PathBuf>("index").unwrap();
     let out_prefix = one_orientation_prefix(matches.get_one::<PathBuf>("output-prefix").unwrap());
-    let sbwt_path = path_with(&out_prefix, ".sbwt");
-    let sbwt_out = BufWriter::new(File::create(&sbwt_path).unwrap()); // Open already here to fail early if problems
-    let index = load_index(indexfile, false);
-    // We unwrap the enum here because Dbg<...> needs a concrete SubsetSeq type
-    let rev_comp = index.rev_comp;
-    let written = match index.index {
-        SbwtIndexType::SubsetMatrix(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
-        SbwtIndexType::SubsetCorrectionSets(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
-        SbwtIndexType::SubsetInterleavedMatrix(sbwt) => remove_revcomp_to_type(sbwt, rev_comp, matches, indexfile, &out_prefix, sbwt_out),
-    };
-    if !written {
-        let _ = std::fs::remove_file(&sbwt_path);
-    }
-}
-
-// remove_revcomp with the output type of --type.
-fn remove_revcomp_to_type<SS: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, rev_comp: RevCompProperty, matches: &clap::ArgMatches, indexfile: &Path, out_prefix: &Path, sbwt_out: BufWriter<File>) -> bool {
-    // The type strings are validated by clap
-    match matches.get_one::<String>("type").unwrap().as_str() {
-        "bit_matrix" => remove_revcomp::<SS, SubsetMatrix>(sbwt, rev_comp, SbwtIndexType::SubsetMatrix, matches, indexfile, out_prefix, sbwt_out),
-        "correction_sets" => remove_revcomp::<SS, SubsetCorrectionSets>(sbwt, rev_comp, SbwtIndexType::SubsetCorrectionSets, matches, indexfile, out_prefix, sbwt_out),
-        "interleaved_matrix" => remove_revcomp::<SS, SubsetInterleavedMatrix>(sbwt, rev_comp, SbwtIndexType::SubsetInterleavedMatrix, matches, indexfile, out_prefix, sbwt_out),
-        t => panic!("unknown index type {}", t),
-    }
-}
-
-// remove_revcomp_command on the index of type SS, with sbwt::RemoveRevComp: the suffix group marks
-// from index.sufgroups, else from index.lcs, else computed; the new index is built in the type T of
-// --type (`wrap` puts it into the enum).
-// Returns whether an index was written.
-fn remove_revcomp<SS: SubsetSeq + Send + Sync + 'static, T: SubsetSeq + Send + Sync + 'static>(sbwt: SbwtIndex<SS>, rev_comp: RevCompProperty, wrap: fn(SbwtIndex<T>) -> SbwtIndexType, matches: &clap::ArgMatches,
-        indexfile: &Path, out_prefix: &Path, mut sbwt_out: BufWriter<File>) -> bool {
+    let target_type = matches.get_one::<String>("type").unwrap();
     let n_threads = *matches.get_one::<usize>("threads").unwrap();
-    let mem_gb = *matches.get_one::<usize>("mem-gb").unwrap();
-    let temp_dir = matches.get_one::<PathBuf>("temp-dir").unwrap();
-    let build_lcs = matches.get_flag("build-lcs");
-    let build_sufgroups = matches.get_flag("build-sufgroups");
-    let total_start = std::time::Instant::now();
-    let (k, precalc_length, n_kmers_in, n_sets_in) = (sbwt.k(), sbwt.get_lookup_table().prefix_length, sbwt.n_kmers(), sbwt.n_sets());
-    let marked = rev_comp == RevCompProperty::Disjoint;
-    let dummy_share = |n_kmers: usize, n_sets: usize| 100.0 * (n_sets - n_kmers) as f64 / n_kmers.max(1) as f64;
-    log::info!("Input index: k = {}, {} k-mers, {} dummy sets ({:.2}% of the k-mers), prefix lookup table length {}{}",
-        k, n_kmers_in, n_sets_in - n_kmers_in, dummy_share(n_kmers_in, n_sets_in), precalc_length,
-        if marked { ", a one-orientation index" } else { "" });
+    let start = std::time::Instant::now();
 
-    if marked {
-        // RemoveRevComp trusts the mark: nothing to remove, nothing to write
+    let sbwt_path = path_with(&out_prefix, ".sbwt");
+    if sbwt_path.exists() && sbwt_path.canonicalize().unwrap() == indexfile.canonicalize().unwrap() {
+        exit_with_error("the output file may not be the input file");
+    }
+
+    // A bit matrix is loaded as the interleaved matrix, which is faster to walk
+    let mut index = SbwtIndexVariant::load_optimized(&mut std::io::BufReader::new(File::open(indexfile).unwrap())).unwrap();
+    let (n_kmers_in, n_sets_in) = (index.n_kmers(), index.n_sets());
+    log::info!("Input index: k = {}, {} k-mers, {} dummy sets, marked {:?}", index.k(), n_kmers_in, n_sets_in - n_kmers_in, index.rev_comp);
+    if index.rev_comp == RevCompProperty::Disjoint {
         log::info!("The index is marked as a one-orientation index already: nothing to do, nothing written");
-        return false;
+        return;
     }
 
     let sufgroups_path = indexfile.with_extension("sufgroups");
-    let lcs_path = default_lcs_path(indexfile);
     let sufgroups = if sufgroups_path.exists() {
-        log::info!("Using the suffix-group bit vector at {}", sufgroups_path.display());
-        let sufgroups = Sufgroups::load(&mut std::io::BufReader::new(File::open(&sufgroups_path).unwrap())).unwrap();
-        assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector in {} does not belong to the index", sufgroups_path.display());
-        Some(sufgroups)
-    } else if lcs_path.exists() {
-        log::info!("Computing the suffix-group bit vector from the LCS array at {}", lcs_path.display());
-        Some(Sufgroups::from_lcs_reader(&mut std::io::BufReader::new(File::open(&lcs_path).unwrap()), k).unwrap())
+        load_sufgroups_for_lookup(&sufgroups_path, &index)
     } else {
-        log::info!("No suffix-group bit vector or LCS array next to the index: computing the suffix-group bit vector from the index");
-        None
+        compute_sufgroups(&index, indexfile, n_threads, false)
     };
 
-    let mut task = sbwt::RemoveRevComp::new(sbwt).subset_seq::<T>().n_threads(n_threads).mem_gb(mem_gb).temp_dir(temp_dir)
-        .build_lcs(build_lcs).build_sufgroups(build_sufgroups);
-    if let Some(sufgroups) = sufgroups {
-        task = task.sufgroups(sufgroups);
+    if index.rev_comp == RevCompProperty::Unknown {
+        log::warn!("The index is not marked as having the reverse complements of all of its k-mers. Checking it first, which takes extra time.");
+        index.rev_comp = index.find_rev_comp_property(n_threads, Some(&sufgroups));
+        if index.rev_comp == RevCompProperty::Unknown {
+            exit_with_error("the index has the reverse complements of only some of its k-mers. It must have all of them (build --add-revcomp).");
+        }
     }
-    let sbwt::RemoveRevCompResult { index, lcs, sufgroups, stats } = task.run();
-    let selection = &stats.selection;
-    log::info!("Unitigs: {} (kept whole {}, dropped {}, split {}); k-mers without their reverse complement in the index: {} ({:.2}%), all kept; sequences written: {} ({} k-mers, {} characters)",
-        selection.n_unitigs, selection.n_unitigs_whole, selection.n_unitigs_dropped, selection.n_unitigs_split, selection.n_unpaired,
-        100.0 * selection.n_unpaired as f64 / n_kmers_in.max(1) as f64, selection.n_sequences_out, selection.n_kmers_out, selection.n_chars_out);
 
-    let index = SbwtIndexVariant::new(wrap(index), RevCompProperty::Disjoint);
-    if !stats.rebuilt {
-        log::info!("No k-mer has its reverse complement in the index: nothing to remove. Writing the index marked as a one-orientation index (searched in both orientations) to {}", path_with(out_prefix, ".sbwt").display());
+    // Opened only now, so that an existing file is not lost if the index is refused above
+    let mut sbwt_out = BufWriter::new(File::create(&sbwt_path).unwrap());
+    let mut index = if index.rev_comp == RevCompProperty::Disjoint {
+        log::info!("No k-mer has its reverse complement in the index: nothing to remove, writing the index marked as a one-orientation index");
+        index
+    } else {
+        let precalc_length = index.get_lookup_table().prefix_length;
+        index.build_select();
+        sbwt::filter_to_one_orientation(index, sufgroups, precalc_length, n_threads).unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&sbwt_path);
+            exit_with_error(&e.to_string())
+        })
+    };
+
+    if matches.get_flag("build-lcs") {
+        let path = path_with(&out_prefix, ".lcs");
+        log::info!("Building the LCS array");
+        let n_bytes = index.build_lcs(n_threads, false).serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
+        log::info!("Wrote the LCS array to {}: {} bytes", path.display(), n_bytes);
     }
-    let (n_kmers_out, n_sets_out) = (index.n_kmers(), index.n_sets());
-    let sbwt_bytes = index.serialize(&mut sbwt_out).unwrap();
+    if matches.get_flag("build-sufgroups") {
+        let path = path_with(&out_prefix, ".sufgroups");
+        log::info!("Building the suffix-group bit vector");
+        let n_bytes = sufgroups_from_sbwt(&index, n_threads, false).serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
+        log::info!("Wrote the suffix-group bit vector to {}: {} bytes", path.display(), n_bytes);
+    }
+
+    let has_target_type = matches!((&index.index, target_type.as_str()),
+        (SbwtIndexType::SubsetMatrix(_), "bit_matrix") | (SbwtIndexType::SubsetCorrectionSets(_), "correction_sets") | (SbwtIndexType::SubsetInterleavedMatrix(_), "interleaved_matrix"));
+    if !has_target_type {
+        index = SbwtIndexVariant::new(transform_index(index.index, target_type), index.rev_comp);
+    }
+    let n_bytes = index.serialize(&mut sbwt_out).unwrap();
     sbwt_out.flush().unwrap();
-    log::info!("Wrote sbwt index to {}: {} bytes ({:.2} bits / k-mer)", path_with(out_prefix, ".sbwt").display(), sbwt_bytes, sbwt_bytes as f64 * 8.0 / n_kmers_out.max(1) as f64);
-    if !stats.rebuilt {
-        return true;
-    }
-    if let Some(lcs) = lcs {
-        let path = path_with(out_prefix, ".lcs");
-        let n = lcs.serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
-        log::info!("Wrote lcs array to {}: {} bytes", path.display(), n);
-    }
-    if let Some(sufgroups) = sufgroups {
-        let path = path_with(out_prefix, ".sufgroups");
-        let n = sufgroups.serialize(&mut BufWriter::new(File::create(&path).unwrap())).unwrap();
-        log::info!("Wrote the suffix-group bit vector to {}: {} bytes", path.display(), n);
-    }
-
-    // Report
-    let in_bytes = std::fs::metadata(indexfile).map(|m| m.len()).unwrap_or(0);
-    log::info!("Output index: {} k-mers ({:.2}% of the input), {} SBWT sets, {} dummy sets ({:.2}% of the k-mers; input {:.2}%), {} bytes ({:.1}% of the input file)",
-        n_kmers_out, 100.0 * n_kmers_out as f64 / n_kmers_in.max(1) as f64, n_sets_out, n_sets_out - n_kmers_out,
-        dummy_share(n_kmers_out, n_sets_out), dummy_share(n_kmers_in, n_sets_in), sbwt_bytes, 100.0 * sbwt_bytes as f64 / in_bytes.max(1) as f64);
-    log::info!("Time: unitigs {:.1} s, selection {:.1} s, orientations {:.1} s ({} sequences reverse complemented), build {:.1} s, total {:.1} s",
-        stats.t_export, stats.t_select, stats.t_reorient, stats.n_reversed, stats.t_build, total_start.elapsed().as_secs_f64());
-    if dummy_share(n_kmers_out, n_sets_out) > 1.5 * dummy_share(n_kmers_in, n_sets_in) + 1.0 {
-        log::warn!("The share of dummy sets grew from {:.2}% to {:.2}% of the k-mers", dummy_share(n_kmers_in, n_sets_in), dummy_share(n_kmers_out, n_sets_out));
-    }
-    true
+    let (n_kmers, n_sets) = (index.n_kmers(), index.n_sets());
+    log::info!("Wrote the index to {}: {} bytes, {} k-mers ({:.2}% of the input), {} dummy sets", sbwt_path.display(), n_bytes, n_kmers, 100.0 * n_kmers as f64 / n_kmers_in.max(1) as f64, n_sets - n_kmers);
+    log::info!("Total time: {:.1} s", start.elapsed().as_secs_f64());
 }
 
 fn stats_command(matches: &clap::ArgMatches) {
@@ -1819,6 +1782,11 @@ fn build_subcommand() -> clap::Command {
             .help("The input is unitigs of a canonical de Bruijn graph (every k-mer in one orientation only), already oriented so that neighbouring unitigs link up, e.g. with sbwt orient-unitigs. No reverse complements are added, and the index is marked so that queries search both orientations of a k-mer. The build fails if some k-mer is in the input in both orientations. Unitigs that are not oriented give a correct but larger index.")
             .long("from-oriented-unitigs")
             .conflicts_with("add-revcomp")
+            .action(clap::ArgAction::SetTrue))
+        .arg(clap::Arg::new("from-unitigs-unchecked")
+            .help("Like --from-oriented-unitigs, but without checking that no k-mer is in the input in both orientations, which saves time. If some k-mer is, the index is wrongly marked as a one-orientation index, and results may be wrong. The check can be run later with sbwt check-rev-comp.")
+            .long("from-unitigs-unchecked")
+            .conflicts_with_all(["add-revcomp", "from-oriented-unitigs"])
             .action(clap::ArgAction::SetTrue))
         .arg(clap::Arg::new("add-all-dummy-paths")
             .help("Include all dummy paths for every DNA run in the input, not only those strictly required by the SBWT structure.")
@@ -2273,7 +2241,7 @@ fn main() {
             )
         )
         .subcommand(clap::Command::new("remove-revcomp")
-            .about("Build an index with one orientation of every k-mer pair from an existing index, without the original data: of every k-mer x whose reverse complement is in the index too, one of the two is kept (half the k-mers for an index built with --add-revcomp); k-mers whose reverse complement is not in the index are kept. The result is a one-orientation index, searched in both orientations. Works on the unitigs of the index, which are oriented so that neighbouring ones link up. Uses the suffix-group bit vector (BV, index.sufgroups) or the LCS array (index.lcs) next to the index if there is one. If nothing can be removed, the index is written marked as a one-orientation index (or, if it is marked already, nothing is written). An index marked as a one-orientation index is not checked again.")
+            .about("Keep one orientation of every k-mer of an index that has the reverse complements of all of its k-mers (build --add-revcomp), without the original data. The result has half the k-mers, and is marked as a one-orientation index, which is searched in both orientations. An index that is not marked as having all reverse complements is checked first, and refused if it has only some of them. Uses the suffix-group bit vector (index.sufgroups) or the LCS array (index.lcs) next to the index if there is one.")
             .arg_required_else_help(true)
             .arg(clap::Arg::new("index")
                 .help("SBWT index file")
@@ -2294,19 +2262,6 @@ fn main() {
                 .long("type")
                 .default_value("interleaved_matrix")
                 .value_parser(["bit_matrix", "correction_sets", "interleaved_matrix"])
-            )
-            .arg(clap::Arg::new("temp-dir")
-                .help("Directory for temporary files: the unitigs, the kept sequences, and those of the construction.")
-                .long("temp-dir")
-                .default_value(".")
-                .value_parser(clap::value_parser!(std::path::PathBuf))
-            )
-            .arg(clap::Arg::new("mem-gb")
-                .help("An approximate memory budget for the construction of the new index, in gigabytes.")
-                .short('m')
-                .long("mem-gb")
-                .default_value("8")
-                .value_parser(clap::value_parser!(usize))
             )
             .arg(clap::Arg::new("build-lcs")
                 .help("Also build the LCS array of the new index")

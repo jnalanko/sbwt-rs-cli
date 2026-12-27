@@ -2,14 +2,13 @@
 //! ([crate::RevCompProperty::Disjoint]): a k-mer and its reverse complement count as the same
 //! k-mer. The intersection and the difference keep a subset of the first index with [filter]; the
 //! union adds to the larger index the k-mers of the smaller one that it does not have in either
-//! orientation ([canonical_union_filter]), or merges the two indexes as they are and keeps one
-//! orientation of every k-mer with [crate::RemoveRevComp] ([canonical_union_rebuild]).
+//! orientation ([canonical_union_filter]).
 
 use std::sync::Arc;
 
 use bitvec::prelude::*;
 
-use super::{filter, merge, merge_with_removed_positions, result_k_minus_1_marks, MergeInterleaving};
+use super::{filter, merge, MergeInterleaving};
 use super::intersect_difference::MissingSelectSupport;
 use crate::{KmerLookupIndex, SbwtIndex, SubsetSeq, Sufgroups};
 
@@ -144,32 +143,6 @@ pub fn canonical_union_filter<SS: SubsetSeq + Send + Sync + Clone>(
     Ok(merge(larger, rest, interleaving, new_prefix_lookup_table_length, n_threads))
 }
 
-/// The union of two one-orientation indexes, a k-mer and its reverse complement counting as the same
-/// k-mer: the two indexes merged as they are ([merge]; a k-mer that one index has in one orientation
-/// and the other in the other is then in both orientations), and then one orientation of every
-/// k-mer kept with [crate::RemoveRevComp] (the unitigs of the merged index, one k-mer of every
-/// pair, new orientations, a new index), with `n_threads`, `mem_gb` and `temp_dir` as there. The
-/// result is Disjoint, in orientations chosen anew (not those of the inputs). The suffix-group
-/// bit vector of the merged index, which RemoveRevComp needs, is taken from the merge
-/// ([result_k_minus_1_marks]) instead of computed from the merged index.
-///
-/// Both inputs must be Disjoint (the caller checks it).
-pub fn canonical_union_rebuild<SS: SubsetSeq + Send + Sync + 'static>(
-    index1: Arc<SbwtIndex<SS>>,
-    index2: Arc<SbwtIndex<SS>>,
-    new_prefix_lookup_table_length: usize,
-    n_threads: usize,
-    mem_gb: usize,
-    temp_dir: impl Into<std::path::PathBuf>,
-) -> SbwtIndex<SS> {
-    let interleaving = Arc::new(MergeInterleaving::new(&index1, &index2, false, n_threads));
-    let is_leader = interleaving.is_leader.clone(); // 1 bit per position; the merge frees the rest
-    let (merged, removed) = merge_with_removed_positions(index1, index2, interleaving, new_prefix_lookup_table_length, n_threads);
-    let sufgroups = Sufgroups::new(result_k_minus_1_marks(&is_leader, Some(&removed), n_threads));
-    drop((is_leader, removed));
-    crate::RemoveRevComp::new(merged).sufgroups(sufgroups).n_threads(n_threads).mem_gb(mem_gb).temp_dir(temp_dir).run().index
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,17 +240,6 @@ mod tests {
             let (scratch, _) = BitPackedKmerSortingMem::new_from_vecs(&expected, k).run();
             assert_eq!(union.sbwt, scratch.sbwt);
         }
-        // The other method: the same k-mers up to orientation, Disjoint
-        let temp = std::env::temp_dir().join(format!("sbwt-canonical-union-test-{}", std::process::id()));
-        std::fs::create_dir_all(&temp).unwrap();
-        let rebuilt = canonical_union_rebuild(Arc::new(a.clone()), Arc::new(b.clone()), 4, 2, 1, &temp);
-        assert!(rebuilt.check_one_orientation(2).is_ok());
-        let mut got: Vec<Vec<u8>> = kmers_of(&rebuilt).iter().map(|x| canonical(x)).collect();
-        got.sort();
-        let mut expected_canonical: Vec<Vec<u8>> = expected.iter().map(|x| canonical(x)).collect();
-        expected_canonical.sort();
-        assert_eq!(got, expected_canonical);
-        std::fs::remove_dir_all(&temp).unwrap();
         // B a subset of A, in the opposite orientation: the union is A
         let mut sub_seqs = vec![seqs[1][50..250].to_vec()];
         crate::reverse_complement_in_place(&mut sub_seqs[0]);
