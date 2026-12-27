@@ -327,8 +327,6 @@ fn build_command(matches: &clap::ArgMatches){
         open_reader()
     };
 
-    let out_prefix = if one_orientation { one_orientation_prefix(out_prefix) } else { out_prefix.clone() };
-
     // Need to do this to be able to append .sbwt to the filename (PathBuf can only set extension, which replaces the existing one, meaning we can't stack extensions).
     let mut sbwt_outfile = out_prefix.clone().into_os_string().into_string().unwrap();
 
@@ -393,7 +391,7 @@ fn build_command(matches: &clap::ArgMatches){
     }
 }
 
-// The output files of a one-orientation index get the suffix _one_orientation on the prefix,
+// The output files of remove-revcomp get the suffix _one_orientation on the prefix,
 // unless the prefix already ends with it.
 fn one_orientation_prefix(prefix: &Path) -> PathBuf {
     if prefix.to_string_lossy().ends_with("_one_orientation") {
@@ -1800,7 +1798,7 @@ fn build_subcommand() -> clap::Command {
             .short('r')
             .action(clap::ArgAction::SetTrue))
         .arg(clap::Arg::new("one-orientation")
-            .help("Build a one-orientation index, without reverse complements, marked so that queries search both orientations of a k-mer. The input is read twice: the sequences are first oriented so that neighbouring k-mers link up. Smallest when every k-mer is in the input in one orientation only, as in the unitigs of a canonical de Bruijn graph (e.g. from GGCAT); a k-mer that is in the input in both orientations is in the index in both. Adds _one_orientation to the output prefix.")
+            .help("Build a one-orientation index, without reverse complements, marked so that queries search both orientations of a k-mer. The input is read twice: the sequences are first oriented so that neighbouring k-mers link up. Smallest when every k-mer is in the input in one orientation only, as in the unitigs of a canonical de Bruijn graph (e.g. from GGCAT); a k-mer that is in the input in both orientations is in the index in both.")
             .long("one-orientation")
             .conflicts_with("add-revcomp")
             .action(clap::ArgAction::SetTrue))
