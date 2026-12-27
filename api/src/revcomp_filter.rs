@@ -83,7 +83,7 @@ fn filter_closed<SS: SubsetSeq + Send + Sync + Clone>(sbwt: SbwtIndex<SS>, sufgr
 /// per node of `sbwt`, for [filter](crate::filter). The bits of the dummy nodes have no meaning.
 ///
 /// Takes 16 bytes per unitig (each twin counted) and about 2 bits per node of working space.
-fn mark_one_orientation<SS: SubsetSeq + Sync>(sbwt: &SbwtIndex<SS>, sufgroups: &Sufgroups, n_threads: usize) -> Result<BitVec<u64, Lsb0>, RevCompFilterError> {
+pub fn mark_one_orientation<SS: SubsetSeq + Sync>(sbwt: &SbwtIndex<SS>, sufgroups: &Sufgroups, n_threads: usize) -> Result<BitVec<u64, Lsb0>, RevCompFilterError> {
     assert_eq!(sufgroups.len(), sbwt.n_sets(), "the suffix-group bit vector does not belong to the index");
     if !sbwt.sbwt().has_select_support() {
         return Err(RevCompFilterError::MissingSelectSupport);
