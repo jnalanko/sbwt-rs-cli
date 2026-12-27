@@ -212,7 +212,7 @@ mod query_batch;
 pub use query_batch::{QueryBatch, SeqRecordStream};
 
 mod revcomp_filter;
-pub use revcomp_filter::{filter_to_one_orientation, RevCompFilterError};
+pub use revcomp_filter::{filter_to_one_orientation, mark_one_orientation, RevCompFilterError};
 
 mod subsetseq;
 pub use subsetseq::*;
