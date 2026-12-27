@@ -228,7 +228,8 @@ fn run_builder<SS: SubsetSeq + Send + Sync>(matches: &clap::ArgMatches, reader: 
     let build_lcs = matches.get_flag("build-lcs");
     let build_sufgroups = matches.get_flag("build-sufgroups");
     // run_with_sufgroups if the marks are wanted, run otherwise; with the RevCompProperty that the
-    // builder gives the index
+    // builder gives the index. This is a macro because the builders are different types without a
+    // common trait, so that a closure or a generic function could not take all of them.
     macro_rules! run {
         ($builder:expr) => {{
             let rev_comp = $builder.rev_comp_property();
