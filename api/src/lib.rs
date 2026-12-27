@@ -79,7 +79,11 @@
 //! to turn the data into canonical unitigs containing each k-mer in only one orientation. After this, it is
 //! **very important** to [reorient the unitigs](optimize_unitig_orientation) to maintain a consistent orientation for neighboring k-mers
 //! since as explained [here](#details-on-the-space-usage-of-the-index), each
-//! k-mer without a direct predecessor increases the index size. 
+//! k-mer without a direct predecessor increases the index size. Then build the index from the reoriented unitigs with
+//! [one_orientation](builder::BitPackedKmerSortingMem::one_orientation) enabled: this checks that no k-mer is in the index in
+//! both orientations. To reorient the sequences while they are streamed to the construction, wrap the stream in [SeqStreamWithOrientations].
+//! On the command line, the same is done with `sbwt orient-unitigs` followed by `sbwt build --from-oriented-unitigs`.
+//!
 //! The payoff of this approach is up to two times smaller index size compared to indexing both orientations explicitly, with the drawback that now queries
 //! need to be run in both orientations.
 //! 
@@ -328,8 +332,14 @@ impl crate::SeqStream for JSeqIOSeqStreamWrapper {
 /// ```
 /// 
 ///
-/// This calls [unitig_flipper::optimize_unitig_orientation]: see there for the requirements on the
-/// input (sequences of ACGT only) and the memory use.
+/// The sequences must consist of the characters ACGT only, and be at least k - 1 long: panics if a
+/// sequence is too short, or if its first or last k - 1 characters have another character. Any
+/// k >= 2 is supported.
+///
+/// The sequences are not kept in memory: the peak is about 70 bytes per sequence for k <= 33 and
+/// about 110 for larger k, whatever the lengths of the sequences. This is a wrapper for
+/// [unitig_flipper::optimize_unitig_orientation], also available on the command line as
+/// `sbwt orient-unitigs`.
 pub fn optimize_unitig_orientation<SS: crate::SeqStream>(input: SS, k: usize, n_threads: usize) -> Vec<Orientation> {
     unitig_flipper::optimize_unitig_orientation(UnitigFlipperSeqStreamWrapper { inner: input }, k, n_threads)
 }

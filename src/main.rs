@@ -15,6 +15,7 @@ use sbwt::sbwt_index_variant::{SbwtIndexType, SbwtIndexVariant};
 use sbwt::*;
 use sbwt::benchmark;
 use std::sync::Arc;
+use jseqio::writer::SeqRecordWriter;
 
 mod check;
 
@@ -374,6 +375,37 @@ fn build_command(matches: &clap::ArgMatches){
         let sufgroups_bytes = sufgroups.serialize(&mut sufgroups_out).unwrap();
         log::info!("Wrote the suffix-group bit vector: {} bytes ({:.2} bits / k-mer)", sufgroups_bytes, sufgroups_bytes as f64 * 8.0 / sbwt_kmers as f64);
     }
+}
+
+// `sbwt orient-unitigs`: a wrapper for the crate unitig_flipper. The input is read twice: first
+// to choose the orientations, then to write the sequences in them.
+fn orient_unitigs_command(matches: &clap::ArgMatches) {
+    let infile = matches.get_one::<PathBuf>("input").unwrap();
+    let outfile = matches.get_one::<PathBuf>("output").unwrap();
+    let k = *matches.get_one::<usize>("k").unwrap();
+    let n_threads = *matches.get_one::<usize>("threads").unwrap();
+
+    let open_input = || jseqio::reader::DynamicFastXReader::from_file(infile).unwrap();
+    let reader = MySeqReader{inner: open_input()};
+    if outfile.exists() { // The input is read again after the output file is created
+        assert!(outfile.canonicalize().unwrap() != infile.canonicalize().unwrap(), "the output file may not be the input file");
+    }
+    let mut writer = jseqio::writer::DynamicFastXWriter::new_to_file(outfile).unwrap(); // Open already here to fail early if problems
+
+    let orientations = sbwt::optimize_unitig_orientation(reader, k, n_threads);
+    let n_reversed = orientations.iter().filter(|&&ori| ori == sbwt::Orientation::Reverse).count();
+    log::info!("Reverse complementing {} of {} unitigs", n_reversed, orientations.len());
+
+    let mut reader = open_input();
+    for ori in orientations {
+        let mut rec = reader.read_next().unwrap().unwrap().to_owned();
+        if ori == sbwt::Orientation::Reverse {
+            rec.reverse_complement();
+        }
+        writer.write(&rec).unwrap();
+    }
+    writer.flush().unwrap();
+    log::info!("Wrote the oriented unitigs to {}", outfile.display());
 }
 
 // The output files of remove-revcomp get the suffix _one_orientation on the prefix,
@@ -1783,7 +1815,7 @@ fn build_subcommand() -> clap::Command {
             .short('r')
             .action(clap::ArgAction::SetTrue))
         .arg(clap::Arg::new("from-oriented-unitigs")
-            .help("The input is unitigs of a canonical de Bruijn graph (every k-mer in one orientation only), already oriented so that neighbouring unitigs link up, e.g. with unitig-flipper. No reverse complements are added, and the index is marked so that queries search both orientations of a k-mer. The build fails if some k-mer is in the input in both orientations. Unitigs that are not oriented give a correct but larger index.")
+            .help("The input is unitigs of a canonical de Bruijn graph (every k-mer in one orientation only), already oriented so that neighbouring unitigs link up, e.g. with sbwt orient-unitigs. No reverse complements are added, and the index is marked so that queries search both orientations of a k-mer. The build fails if some k-mer is in the input in both orientations. Unitigs that are not oriented give a correct but larger index.")
             .long("from-oriented-unitigs")
             .conflicts_with("add-revcomp")
             .action(clap::ArgAction::SetTrue))
@@ -1832,6 +1864,37 @@ fn main() {
             .action(clap::ArgAction::SetTrue)
         )
         .subcommand(build_subcommand())
+        .subcommand(clap::Command::new("orient-unitigs")
+            .about("Reverse complement unitigs so that neighbouring ones link up, for a smaller index with build --from-oriented-unitigs")
+            .arg_required_else_help(true)
+            .arg(clap::Arg::new("input")
+                .help("Unitigs in FASTA or FASTQ, possibly gzipped. Only the characters ACGT, and every k-mer in one orientation only, as in the unitigs of a canonical de Bruijn graph (e.g. from GGCAT)")
+                .short('i')
+                .long("input")
+                .required(true)
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+            )
+            .arg(clap::Arg::new("output")
+                .help("Output file. The format is chosen by the file extension; gzipped if it ends with .gz")
+                .short('o')
+                .long("output")
+                .required(true)
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+            )
+            .arg(clap::Arg::new("k")
+                .help("k-mer length: the same as in the build")
+                .short('k')
+                .required(true)
+                .value_parser(clap::value_parser!(usize))
+            )
+            .arg(clap::Arg::new("threads")
+                .help("Number of threads")
+                .short('t')
+                .long("threads")
+                .default_value("4")
+                .value_parser(clap::value_parser!(usize))
+            )
+        )
         .subcommand(clap::Command::new("build-lcs")
             .arg_required_else_help(true)
             .about("Build the LCS array given an existing SBWT. Note that it's also possible build the SBWT and the LCS at the same time with the build-command.")
@@ -2580,6 +2643,7 @@ fn main() {
 
     match matches.subcommand(){
         Some(("build", sub_matches)) => build_command(sub_matches),
+        Some(("orient-unitigs", sub_matches)) => orient_unitigs_command(sub_matches),
         Some(("build-list-kmers-on-disk", sub_matches)) => build_list_kmers_on_disk_command(sub_matches),
         Some(("build-from-kmers-on-disk", sub_matches)) => build_from_kmers_on_disk_command(sub_matches),
         Some(("build-lcs", sub_matches)) => build_lcs_command(sub_matches),
