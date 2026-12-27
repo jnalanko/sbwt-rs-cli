@@ -253,7 +253,7 @@ fn run_builder<SS: SubsetSeq + Send + Sync>(matches: &clap::ArgMatches, reader: 
     #[cfg(not(feature = "libsais"))]
     let via_libsais = false;
     let add_revcomp = matches.get_flag("add-revcomp");
-    let one_orientation = matches.get_flag("one-orientation");
+    let one_orientation = matches.get_flag("from-oriented-unitigs");
     let add_all_dummy_paths = matches.get_flag("add-all-dummy-paths");
     let precalc_length = *matches.get_one::<usize>("prefix-precalc-length").unwrap();
     let temp_dir = matches.get_one::<std::path::PathBuf>("temp-dir").unwrap();
@@ -300,7 +300,7 @@ fn build_command(matches: &clap::ArgMatches){
     // have a measurable performance hit? It's probably alright if the input sequences
     // are long (100+ base pairs?), but I'm not sure about shorter sequences. We could switch 
     //to enum dispatch or even monomorphized IO.
-    let open_reader = || -> Box<dyn crate::SeqStream + Send> { match &input_mode {
+    let reader: Box<dyn crate::SeqStream + Send> = match &input_mode {
         InputMode::SingleFile(path_buf) => {
             let reader = MySeqReader{inner: jseqio::reader::DynamicFastXReader::from_file(path_buf).unwrap()};
             Box::new(reader)
@@ -310,21 +310,6 @@ fn build_command(matches: &clap::ArgMatches){
             let multi_reader = MyMultiFileSeqReader::new(paths);
             Box::new(multi_reader)
         }
-    }};
-
-    // A one-orientation index: the input is read twice, first to choose the orientation of each
-    // sequence, then to build from the sequences in those orientations.
-    let one_orientation = matches.get_flag("one-orientation");
-    let reader: Box<dyn crate::SeqStream + Send> = if one_orientation {
-        let k = *matches.get_one::<usize>("k").unwrap();
-        let n_threads = *matches.get_one::<usize>("threads").unwrap();
-        log::info!("Choosing the orientations of the input sequences");
-        let start_time = std::time::Instant::now();
-        let orientations = sbwt::optimize_unitig_orientation(open_reader(), k, n_threads);
-        log::info!("Orientations chosen in {:.2} seconds", start_time.elapsed().as_secs_f64());
-        Box::new(sbwt::SeqStreamWithOrientations::new(open_reader(), orientations))
-    } else {
-        open_reader()
     };
 
     // Need to do this to be able to append .sbwt to the filename (PathBuf can only set extension, which replaces the existing one, meaning we can't stack extensions).
@@ -336,7 +321,7 @@ fn build_command(matches: &clap::ArgMatches){
 
     log::info!("Building SBWT");
     let start_time = std::time::Instant::now();
-    // If the build panics (with --one-orientation, when the input has both orientations of a
+    // If the build panics (with --from-oriented-unitigs, when the input has both orientations of a
     // k-mer), the empty output file opened above is removed before the panic continues.
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match index_type.as_str() {
         "bit_matrix" => {
@@ -1797,9 +1782,9 @@ fn build_subcommand() -> clap::Command {
             .long("add-revcomp")
             .short('r')
             .action(clap::ArgAction::SetTrue))
-        .arg(clap::Arg::new("one-orientation")
-            .help("Build a one-orientation index, without reverse complements, marked so that queries search both orientations of a k-mer. The input is read twice: the sequences are first oriented so that neighbouring k-mers link up. Smallest when every k-mer is in the input in one orientation only, as in the unitigs of a canonical de Bruijn graph (e.g. from GGCAT); a k-mer that is in the input in both orientations is in the index in both.")
-            .long("one-orientation")
+        .arg(clap::Arg::new("from-oriented-unitigs")
+            .help("The input is unitigs of a canonical de Bruijn graph (every k-mer in one orientation only), already oriented so that neighbouring unitigs link up, e.g. with unitig-flipper. No reverse complements are added, and the index is marked so that queries search both orientations of a k-mer. The build fails if some k-mer is in the input in both orientations. Unitigs that are not oriented give a correct but larger index.")
+            .long("from-oriented-unitigs")
             .conflicts_with("add-revcomp")
             .action(clap::ArgAction::SetTrue))
         .arg(clap::Arg::new("add-all-dummy-paths")
@@ -1965,7 +1950,7 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("both-orientations")
-                .help("Search both orientations of the queries: a k-mer is found if it or its reverse complement is in the index, for an index that has some k-mers in one orientation only (e.g. built without --add-revcomp). Without --both-orientations and --one-orientation, a one-orientation index (build --one-orientation) is searched in both orientations and other indexes forward only.")
+                .help("Search both orientations of the queries: a k-mer is found if it or its reverse complement is in the index, for an index that has some k-mers in one orientation only (e.g. built without --add-revcomp). Without --both-orientations and --one-orientation, a one-orientation index (build --from-oriented-unitigs) is searched in both orientations and other indexes forward only.")
                 .long("both-orientations")
                 .action(clap::ArgAction::SetTrue)
                 .conflicts_with("one-orientation")
@@ -2036,7 +2021,7 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
             )
             .arg(clap::Arg::new("both-orientations")
-                .help("Search both orientations of the queries: the match length at a position is that of the longest match of the query or its reverse complement. Without --both-orientations and --one-orientation, a one-orientation index (build --one-orientation) is searched in both orientations and other indexes forward only.")
+                .help("Search both orientations of the queries: the match length at a position is that of the longest match of the query or its reverse complement. Without --both-orientations and --one-orientation, a one-orientation index (build --from-oriented-unitigs) is searched in both orientations and other indexes forward only.")
                 .long("both-orientations")
                 .action(clap::ArgAction::SetTrue)
                 .conflicts_with("one-orientation")
