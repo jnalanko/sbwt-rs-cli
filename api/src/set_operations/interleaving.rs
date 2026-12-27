@@ -206,6 +206,7 @@ impl MergeInterleaving {
         // Validate the SBWT invariant: sum of in-edge counts == n_sets - 1
         // (every non-root node has exactly one in-coming edge).
         // rank() takes 0-based alphabet indices (0..sigma), not ASCII character values.
+        #[cfg(debug_assertions)] // This is expensive to run
         {
             let sigma = index1.alphabet().len();
             let in_edges1: usize = (0..sigma).map(|c| index1.sbwt().rank(c as u8, index1.n_sets())).sum();
