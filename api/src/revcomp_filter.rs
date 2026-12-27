@@ -9,7 +9,7 @@
 //! link up. The edges are those of the index, so no (k-1)-mers need to be stored or sorted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use bitvec::prelude::*;
@@ -51,7 +51,8 @@ impl std::error::Error for RevCompFilterError {}
 /// [Disjoint](RevCompProperty::Disjoint), in the same subset sequence type. The index must be marked
 /// [Closed](RevCompProperty::Closed) and have select support. For an index marked
 /// [Unknown](RevCompProperty::Unknown), find the property first with
-/// [SbwtIndex::find_rev_comp_property]: a wrong mark is not always detected here.
+/// [SbwtIndex::find_rev_comp_property]: a wrong mark is not always detected here. With several
+/// threads, the orientations that are kept can vary between runs.
 pub fn filter_to_one_orientation(
     index: SbwtIndexVariant,
     sufgroups: Sufgroups,
@@ -329,47 +330,65 @@ impl<'a, SS: SubsetSeq + Sync> Unitigs<'a, SS> {
     // From every unitig not visited yet, a BFS goes forward and another one backward, without
     // switching direction. Going backward from a unitig is going forward from its twin, and then
     // keeping the twins of the unitigs visited.
+    //
+    // Every thread runs its own searches, and a pair of twins belongs to the search that visits it
+    // first. So also with many threads, a unitig that is visited going forward has a predecessor
+    // that is kept. Only where searches meet can the orientations disagree. A single search is too
+    // narrow in a genome graph to be worth splitting between threads.
     fn choose_orientations(&self, twins: &Twins) -> BitVec {
+        const ROOTS_PER_BLOCK: usize = 256;
         let twin = |id: usize| twins.twin[id].load(Relaxed) as usize;
-        let mut keep: BitVec = bitvec![0; self.n_unitigs];
-        let mut visited: BitVec = bitvec![0; self.n_unitigs];
-        let mut queue = VecDeque::<usize>::new();
-        for root in 0..self.n_unitigs {
-            if visited[root] {
-                continue;
-            }
-            visited.set(root, true);
-            visited.set(twin(root), true);
-            keep.set(root, true);
-            for forward in [true, false] {
-                if !forward {
-                    queue.push_back(twin(root));
-                } else if twin(root) != root { // Else the end of the root is not kept
-                    queue.push_back(root);
-                }
-                while let Some(id) = queue.pop_front() {
-                    let s = self.group_start(twins.ends[id].load(Relaxed) as usize);
-                    for c in (0..DNA_ALPHABET.len()).filter(|&c| self.sbwt.sbwt().set_contains(s, c as u8)) {
-                        let next = self.is_start.rank(self.sbwt.lf_step(s, c));
-                        if visited[next] {
-                            continue;
-                        }
-                        let next_twin = twin(next);
-                        visited.set(next, true);
-                        visited.set(next_twin, true);
-                        if forward {
-                            keep.set(next, true);
-                        } else if next_twin != next {
-                            keep.set(next_twin, true);
-                        }
-                        if next_twin != next { // Else only the half that links to `id` is kept
-                            queue.push_back(next);
-                        }
+        let keep = AtomicBitmap::new(self.n_unitigs);
+        let visited = AtomicBitmap::new(self.n_unitigs); // Only the smaller id of each pair is marked
+        // Whether this call was the first to visit the pair. The read avoids most of the writes to
+        // memory shared by the threads.
+        let visit = |id: usize, twin: usize| {
+            let pair = id.min(twin);
+            !visited.get(pair) && !visited.test_and_set(pair)
+        };
+        let search = |root: usize, forward: bool, queue: &mut VecDeque<usize>| {
+            queue.push_back(root);
+            while let Some(id) = queue.pop_front() {
+                let s = self.group_start(twins.ends[id].load(Relaxed) as usize);
+                for c in (0..DNA_ALPHABET.len()).filter(|&c| self.sbwt.sbwt().set_contains(s, c as u8)) {
+                    let next = self.is_start.rank(self.sbwt.lf_step(s, c));
+                    let next_twin = twin(next);
+                    if !visit(next, next_twin) {
+                        continue;
+                    }
+                    if forward {
+                        keep.set(next, true);
+                    } else if next_twin != next {
+                        keep.set(next_twin, true);
+                    }
+                    if next_twin != next { // Else only the half that links to `id` is kept
+                        queue.push_back(next);
                     }
                 }
             }
-        }
-        keep
+        };
+        let next_block = AtomicUsize::new(0);
+        rayon::broadcast(|_| {
+            let mut queue = VecDeque::<usize>::new();
+            loop {
+                let block_start = next_block.fetch_add(ROOTS_PER_BLOCK, Relaxed);
+                if block_start >= self.n_unitigs {
+                    break;
+                }
+                for root in block_start..(block_start + ROOTS_PER_BLOCK).min(self.n_unitigs) {
+                    let root_twin = twin(root);
+                    if !visit(root, root_twin) {
+                        continue;
+                    }
+                    keep.set(root, true);
+                    if root_twin != root { // Else the end of the root is not kept
+                        search(root, true, &mut queue);
+                    }
+                    search(root_twin, false, &mut queue);
+                }
+            }
+        });
+        keep.into_bitvec()
     }
 
     // Covers the cyclic unitigs, which are the nodes not covered yet, and returns the parts of them
@@ -480,10 +499,10 @@ mod tests {
 
     // Filters the Closed index of `seqs`, and checks that the result has exactly one k-mer of every
     // pair and is the index that is built from scratch from its k-mers. Returns the result.
-    fn filter_and_check(seqs: &[Vec<u8>], k: usize, what: &str) -> SbwtIndex<crate::SubsetMatrix> {
+    fn filter_and_check(seqs: &[Vec<u8>], k: usize, n_threads: usize, what: &str) -> SbwtIndex<crate::SubsetMatrix> {
         let (full, _, sufgroups) = BitPackedKmerSortingMem::new_from_vecs(seqs, k).add_rev_comp(true).build_select_support(true).run_with_sufgroups();
         let closed = SbwtIndexVariant::new(SbwtIndexType::SubsetMatrix(full.clone()), RevCompProperty::Closed);
-        let result = filter_to_one_orientation(closed, sufgroups, full.get_lookup_table().prefix_length, 3).unwrap();
+        let result = filter_to_one_orientation(closed, sufgroups, full.get_lookup_table().prefix_length, n_threads).unwrap();
         assert_eq!(result.rev_comp, RevCompProperty::Disjoint);
         let SbwtIndexType::SubsetMatrix(result) = result.index else { panic!("the subset sequence type changed") };
 
@@ -510,7 +529,7 @@ mod tests {
         for k in 3..=9 {
             for seed in 0..60 {
                 let seqs: Vec<Vec<u8>> = (0..1 + seed % 3).map(|i| gen_random_dna_string(k + (7 * seed as usize) % 90, 1000 * seed + i)).collect();
-                filter_and_check(&seqs, k, &format!("k {}, seed {}", k, seed));
+                filter_and_check(&seqs, k, 3, &format!("k {}, seed {}", k, seed));
             }
         }
     }
@@ -524,22 +543,84 @@ mod tests {
                 for cycle in [s.clone(), [s.clone(), reverse_complement(&s)].concat()] {
                     let circular: Vec<u8> = cycle.iter().cycle().take(cycle.len() + k - 1).copied().collect();
                     let linear = gen_random_dna_string(50, 99);
-                    filter_and_check(std::slice::from_ref(&circular), k, &format!("cycle, k {}, length {}", k, len));
-                    filter_and_check(&[circular, linear], k, &format!("cycle and line, k {}, length {}", k, len));
+                    filter_and_check(std::slice::from_ref(&circular), k, 3, &format!("cycle, k {}, length {}", k, len));
+                    filter_and_check(&[circular, linear], k, 3, &format!("cycle and line, k {}, length {}", k, len));
                 }
             }
         }
     }
 
     // All unitigs of a genome with repeats are before or after each other in the genome, so
-    // consistent orientations need only the dummy nodes of one source.
+    // consistent orientations need only the dummy nodes of one source. With more threads, there can
+    // be more sources where the searches meet.
     #[test]
     fn kept_unitigs_link_up() {
         let k = 21;
         let repeats: Vec<Vec<u8>> = (0..5).map(|i| gen_random_dna_string(50, i)).collect();
         let genome: Vec<u8> = (0..200).flat_map(|i| [gen_random_dna_string(30, 100 + i), repeats[i as usize % 5].clone()].concat()).collect();
-        let result = filter_and_check(&[genome], k, "genome with repeats");
+        let result = filter_and_check(&[genome], k, 1, "genome with repeats");
         assert_eq!(result.n_sets() - result.n_kmers(), k);
+    }
+
+    // The searches one after another, as in unitig_flipper
+    fn serial_bfs(unitigs: &Unitigs<crate::SubsetMatrix>, twins: &Twins) -> BitVec {
+        let twin = |id: usize| twins.twin[id].load(Relaxed) as usize;
+        let mut keep: BitVec = bitvec![0; unitigs.n_unitigs];
+        let mut visited: BitVec = bitvec![0; unitigs.n_unitigs];
+        let mut queue = VecDeque::<usize>::new();
+        for root in 0..unitigs.n_unitigs {
+            if visited[root] {
+                continue;
+            }
+            visited.set(root, true);
+            visited.set(twin(root), true);
+            keep.set(root, true);
+            for forward in [true, false] {
+                if !forward {
+                    queue.push_back(twin(root));
+                } else if twin(root) != root { // Else the end of the root is not kept
+                    queue.push_back(root);
+                }
+                while let Some(id) = queue.pop_front() {
+                    let s = unitigs.group_start(twins.ends[id].load(Relaxed) as usize);
+                    for c in (0..DNA_ALPHABET.len()).filter(|&c| unitigs.sbwt.sbwt().set_contains(s, c as u8)) {
+                        let next = unitigs.is_start.rank(unitigs.sbwt.lf_step(s, c));
+                        if visited[next] {
+                            continue;
+                        }
+                        let next_twin = twin(next);
+                        visited.set(next, true);
+                        visited.set(next_twin, true);
+                        if forward {
+                            keep.set(next, true);
+                        } else if next_twin != next {
+                            keep.set(next_twin, true);
+                        }
+                        if next_twin != next { // Else only the half that links to `id` is kept
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        keep
+    }
+
+    #[test]
+    fn one_thread_gives_the_serial_orientations() {
+        for (k, len) in [(5, 200), (7, 3000), (9, 50_000), (21, 20_000)] {
+            let genome = gen_random_dna_string(len, 3);
+            let mut copy = genome.clone();
+            for i in (0..len).step_by(97) {
+                copy[i] = complement(copy[i]);
+            }
+            let (sbwt, _, sufgroups) = BitPackedKmerSortingMem::new_from_vecs(&[genome, copy], k).add_rev_comp(true).build_select_support(true).run_with_sufgroups();
+            let dummies = sbwt.compute_dummy_node_marks();
+            let unitigs = Unitigs::new(&sbwt, sufgroups.marks(), &dummies);
+            let twins = unitigs.find_twins(&into_atomic(dummies)).unwrap();
+            let one_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            assert_eq!(one_thread.install(|| unitigs.choose_orientations(&twins)), serial_bfs(&unitigs, &twins), "k = {}", k);
+        }
     }
 
     #[test]
